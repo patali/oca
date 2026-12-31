@@ -1,7 +1,9 @@
-/// The sound card's Windows controls: for each playback or recording endpoint, the level and
-/// mute the Windows volume mixer shows, and the sample rate and bit depth Windows runs it at.
+/// The sound card's controls in the operating system: for each playback or recording endpoint,
+/// the level and mute the system's volume mixer shows, and the sample rate and bit depth the
+/// system runs it at.
 ///
-/// Windows offers these only through COM. A COM object is a pointer to a pointer to a table of
+/// This file holds what the rest of the program uses, and the Windows side; the Mac side is in
+/// `audio_mac.blood`. Windows offers these only through COM. A COM object is a pointer to a pointer to a table of
 /// functions, so every method call here reads the function's address from that table and calls
 /// it with the object as first argument.
 namespace oca.audio
@@ -82,6 +84,34 @@ pub extern service AudioSys {
     @target(os: "windows")
     priv fn variant_clear(@ptr mut variant: [u64]) -> i32 = "PropVariantClear";
 
+    // CoreAudio. One call reads every kind of property, so it is declared once for each kind.
+    @target(os: "macos")
+    priv fn ca_has(object: u32, @ptr address: [u32]) -> u8 = "AudioObjectHasProperty";
+    @target(os: "macos")
+    priv fn ca_size(object: u32, @ptr address: [u32], qualifier_size: u32, qualifier: u64, mut size: u32) -> i32 = "AudioObjectGetPropertyDataSize";
+    @target(os: "macos")
+    priv fn ca_get_numbers(object: u32, @ptr address: [u32], qualifier_size: u32, qualifier: u64, mut size: u32, @ptr mut data: [u32]) -> i32 = "AudioObjectGetPropertyData";
+    @target(os: "macos")
+    priv fn ca_get_object(object: u32, @ptr address: [u32], qualifier_size: u32, qualifier: u64, mut size: u32, mut data: u64) -> i32 = "AudioObjectGetPropertyData";
+    @target(os: "macos")
+    priv fn ca_get_level(object: u32, @ptr address: [u32], qualifier_size: u32, qualifier: u64, mut size: u32, mut data: f32) -> i32 = "AudioObjectGetPropertyData";
+    @target(os: "macos")
+    priv fn ca_get_format(object: u32, @ptr address: [u32], qualifier_size: u32, qualifier: u64, mut size: u32, @ptr mut data: [StreamFormat]) -> i32 = "AudioObjectGetPropertyData";
+    @target(os: "macos")
+    priv fn ca_get_formats(object: u32, @ptr address: [u32], qualifier_size: u32, qualifier: u64, mut size: u32, @ptr mut data: [RangedFormat]) -> i32 = "AudioObjectGetPropertyData";
+    @target(os: "macos")
+    priv fn ca_set_numbers(object: u32, @ptr address: [u32], qualifier_size: u32, qualifier: u64, size: u32, @ptr data: [u32]) -> i32 = "AudioObjectSetPropertyData";
+    @target(os: "macos")
+    priv fn ca_set_level(object: u32, @ptr address: [u32], qualifier_size: u32, qualifier: u64, size: u32, @ptr data: [f32]) -> i32 = "AudioObjectSetPropertyData";
+    @target(os: "macos")
+    priv fn ca_set_format(object: u32, @ptr address: [u32], qualifier_size: u32, qualifier: u64, size: u32, @ptr data: [StreamFormat]) -> i32 = "AudioObjectSetPropertyData";
+    @target(os: "macos")
+    priv fn cf_text(string: u64, @ptr mut buf: [u8], room: i64, encoding: u32) -> u8 = "CFStringGetCString";
+    @target(os: "macos")
+    priv fn cf_release(object: u64) = "CFRelease";
+    @target(os: "macos")
+    priv fn usleep(us: u32) -> i32 = "usleep";
+
     @indirect priv fn release(fp: u64, this: u64) -> u32;
     @indirect priv fn enum_endpoints(fp: u64, this: u64, flow: u32, states: u32, mut collection: u64) -> i32;
     @indirect priv fn default_endpoint(fp: u64, this: u64, flow: u32, role: u32, mut device: u64) -> i32;
@@ -130,7 +160,7 @@ pub struct Quality {
     choices: Vec<Format>,
 }
 
-/// A Windows audio call failed. `code` is the `HRESULT`.
+/// A system audio call failed. `code` is the `HRESULT`, or on a Mac the `OSStatus`.
 pub struct AudioError {
     op: str,
     code: i32,
@@ -138,20 +168,72 @@ pub struct AudioError {
 
 /// One playback or recording endpoint of the sound card.
 pub struct Endpoint {
-    /// Windows' identifier for the endpoint.
+    /// The system's identifier for the endpoint.
     id: str,
-    /// What Windows calls it, for example `Speakers` or `External Mic`.
+    /// What the system calls it, for example `Speakers` or `External Mic`.
     name: str,
     recording: bool,
-    /// 0.0 to 1.0, the position of the Windows volume slider.
+    /// 0.0 to 1.0, the position of the system's volume slider.
     volume: f32,
     decibels: f32,
     muted: bool,
-    /// Whether Windows uses it when a program does not choose an endpoint itself.
+    /// Whether the system uses it when a program does not choose an endpoint itself.
     is_default: bool,
-    /// The sample rate and bit depth Windows runs it at. All zero when Windows does not say.
+    /// The sample rate and bit depth the system runs it at. All zero when it does not say.
     format: Format = Format {},
 }
+
+/// The active playback and recording endpoints of the device whose name contains `owner`,
+/// playback first.
+pub fn endpoints(owner: str) -> Vec<Endpoint> needs { std.Unsafe, AudioSys } fails { AudioError } {
+    if std.os.target() is .Windows {
+        return win_endpoints(owner)?
+    } else if std.os.target() is .MacOs {
+        return mac_endpoints(owner)
+    }
+    []
+}
+
+/// Moves an endpoint's volume slider. `volume` is 0.0 to 1.0.
+pub fn set_volume(id: str, volume: f32) needs { std.Unsafe, AudioSys } fails { AudioError } {
+    if std.os.target() is .Windows {
+        win_set_volume(id, volume)?
+    } else if std.os.target() is .MacOs {
+        mac_set_volume(id, volume)?
+    }
+}
+
+pub fn set_mute(id: str, muted: bool) needs { std.Unsafe, AudioSys } fails { AudioError } {
+    if std.os.target() is .Windows {
+        win_set_mute(id, muted)?
+    } else if std.os.target() is .MacOs {
+        mac_set_mute(id, muted)?
+    }
+}
+
+/// The format an endpoint runs at and the ones its hardware accepts, lowest sample rate first.
+pub fn quality(id: str) -> Quality needs { std.Unsafe, AudioSys } fails { AudioError } {
+    if std.os.target() is .Windows {
+        return win_quality(id)?
+    } else if std.os.target() is .MacOs {
+        return mac_quality(id)?
+    }
+    Quality { current: Format {}, choices: [] }
+}
+
+/// Changes the sample rate and bit depth the system runs an endpoint at. Sound playing through
+/// the endpoint stops for a moment. Fails when the endpoint's hardware does not accept the
+/// format.
+pub fn set_format(id: str, wanted: Format) needs { std.Unsafe, AudioSys } fails { AudioError } {
+    if std.os.target() is .Windows {
+        win_set_format(id, wanted)?
+    } else if std.os.target() is .MacOs {
+        mac_set_format(id, wanted)?
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Windows
 
 priv fn u16_at(b: [u8], at: u64) -> u16 {
     b[at].to_u16() | (b[at + 1u64].to_u16() << 8u16)
@@ -416,9 +498,7 @@ priv fn endpoints_of(enumerator: u64, flow: u32, owner: str, mut out: Vec<Endpoi
     drop_object(collection)
 }
 
-/// The active playback and recording endpoints of the device whose name contains `owner`,
-/// playback first.
-pub fn endpoints(owner: str) -> Vec<Endpoint> needs { std.Unsafe, AudioSys } fails { AudioError } {
+priv fn win_endpoints(owner: str) -> Vec<Endpoint> needs { std.Unsafe, AudioSys } fails { AudioError } {
     let e: u64 = enumerator()?
     let out: Vec<Endpoint> = []
     let read: Result<(), AudioError> = try {
@@ -454,15 +534,14 @@ priv fn control_of(id: str) -> u64 needs { std.Unsafe, AudioSys } fails { AudioE
     }
 }
 
-/// Moves an endpoint's Windows volume slider. `volume` is 0.0 to 1.0.
-pub fn set_volume(id: str, volume: f32) needs { std.Unsafe, AudioSys } fails { AudioError } {
+priv fn win_set_volume(id: str, volume: f32) needs { std.Unsafe, AudioSys } fails { AudioError } {
     let control: u64 = control_of(id)?
     let result: i32 = AudioSys.set_level(method(control, VOLUME_SET_SCALAR), control, std.f32.clamp(volume, 0.0f32, 1.0f32), 0u64)
     drop_object(control)
     checked("IAudioEndpointVolume.SetMasterVolumeLevelScalar", result)?
 }
 
-pub fn set_mute(id: str, muted: bool) needs { std.Unsafe, AudioSys } fails { AudioError } {
+priv fn win_set_mute(id: str, muted: bool) needs { std.Unsafe, AudioSys } fails { AudioError } {
     let control: u64 = control_of(id)?
     let result: i32 = AudioSys.set_flag(method(control, VOLUME_SET_MUTE), control, if muted { 1i32 } else { 0i32 }, 0u64)
     drop_object(control)
@@ -519,8 +598,7 @@ priv fn quality_of(device: u64) -> Quality needs { std.Unsafe, AudioSys } fails 
     Quality { current: format_of(now), choices }
 }
 
-/// The format an endpoint runs at and the ones its hardware accepts, lowest sample rate first.
-pub fn quality(id: str) -> Quality needs { std.Unsafe, AudioSys } fails { AudioError } {
+priv fn win_quality(id: str) -> Quality needs { std.Unsafe, AudioSys } fails { AudioError } {
     let device: u64 = device_of(id)?
     let read: Result<Quality, AudioError> = try quality_of(device)
     drop_object(device)
@@ -541,10 +619,8 @@ priv fn wanted_layout(device: u64, wanted: Format) -> Option<Wave> needs { std.U
     layout
 }
 
-/// Changes the sample rate and bit depth Windows runs an endpoint at, as the "Default Format"
-/// box of the Windows sound settings does. Sound playing through the endpoint stops for a
-/// moment. Fails when the endpoint's hardware does not accept the format.
-pub fn set_format(id: str, wanted: Format) needs { std.Unsafe, AudioSys } fails { AudioError } {
+/// Does what the "Default Format" box of the Windows sound settings does.
+priv fn win_set_format(id: str, wanted: Format) needs { std.Unsafe, AudioSys } fails { AudioError } {
     let device: u64 = device_of(id)?
     let found: Result<Option<Wave>, AudioError> = try wanted_layout(device, wanted)
     drop_object(device)

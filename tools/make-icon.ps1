@@ -1,5 +1,6 @@
 # Draws oca's icon (the five-bar mark on a dark plate) and writes it as assets\oca.ico, with
-# one picture for each size Windows asks for. Run it again after changing the drawing.
+# one picture for each size Windows asks for, and as assets\oca.icns for the Mac. Run it again
+# after changing the drawing.
 #   -Preview <file.png>   also save the pictures side by side, to look at
 param([string]$Out = (Join-Path $PSScriptRoot '..\assets\oca.ico'), [string]$Preview)
 Add-Type -AssemblyName System.Drawing
@@ -105,6 +106,27 @@ for ($i = 0; $i -lt $sizes.Count; $i++) {
 foreach ($bytes in $images) { $w.Write($bytes) }
 $w.Flush(); $file.Dispose()
 "wrote $Out ($($sizes.Count) sizes, $((Get-Item $Out).Length) bytes)"
+
+# The Mac's icon file: 'icns', the length of the whole, then for each picture its four-letter
+# kind, its length and a PNG. Numbers have their highest byte first. Mac icons leave a margin
+# around the plate, a tenth of the width on each side.
+function Write-Big([IO.BinaryWriter]$to, [uint32]$n) { $b = [BitConverter]::GetBytes($n); [Array]::Reverse($b); $to.Write($b) }
+$macOut = [IO.Path]::ChangeExtension($Out, '.icns')
+$kinds = [ordered]@{ ic11 = 32; ic12 = 64; ic07 = 128; ic13 = 256; ic08 = 256; ic14 = 512; ic09 = 512; ic10 = 1024 }
+$entries = foreach ($kind in $kinds.Keys) {
+    $edge = $kinds[$kind]; $inner = [int]($edge * 0.8046875); $at = [int](($edge - $inner) / 2)
+    $plate = Draw-Icon $inner
+    $page = New-Object System.Drawing.Bitmap $edge, $edge, ([System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
+    $g = [System.Drawing.Graphics]::FromImage($page); $g.DrawImageUnscaled($plate, $at, $at); $g.Dispose()
+    $png = New-Object IO.MemoryStream; $page.Save($png, [System.Drawing.Imaging.ImageFormat]::Png)
+    $page.Dispose(); $plate.Dispose()
+    , @{ Kind = $kind; Bytes = $png.ToArray() }
+}
+$file = New-Object IO.MemoryStream; $w = New-Object IO.BinaryWriter $file
+$w.Write([Text.Encoding]::ASCII.GetBytes('icns')); Write-Big $w (8 + ($entries | ForEach-Object { 8 + $_.Bytes.Length } | Measure-Object -Sum).Sum)
+foreach ($e in $entries) { $w.Write([Text.Encoding]::ASCII.GetBytes($e.Kind)); Write-Big $w (8 + $e.Bytes.Length); $w.Write([byte[]]$e.Bytes) }
+$w.Flush(); [IO.File]::WriteAllBytes($macOut, $file.ToArray())
+"wrote $macOut ($($entries.Count) sizes, $((Get-Item $macOut).Length) bytes)"
 
 if ($Preview) {
     # Each size as drawn, on a light and on a dark ground, with the small ones also enlarged.

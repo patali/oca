@@ -2,7 +2,7 @@
 ///
 /// The window keeps the device's control interface open while it runs and looks at it a few
 /// times a second, so changes made elsewhere (the buttons on the device, the command line,
-/// the Windows volume mixer) show up here too.
+/// the system's volume mixer) show up here too.
 ///
 /// This file holds what the window knows and what it does. How it looks is in `gui_kit.blood`
 /// (colours and controls) and `gui_pages.blood` (the pages).
@@ -12,7 +12,7 @@ priv const TICK_NS: u64 = 300_000_000u64
 /// How many ticks after the window last talked to the device it reads it once more.
 priv const RECHECK_TICKS: u64 = 4u64
 /// How many ticks after the last thing done or drawn in the window its unused memory is
-/// handed back to Windows. Short, because it costs next to nothing: what is needed again
+/// handed back to the system. Short, because it costs next to nothing: what is needed again
 /// comes back as it is touched.
 priv const QUIET_TICKS: u64 = 10u64
 
@@ -25,13 +25,13 @@ pub enum Msg {
     Slide { name: str, value: f32 },
     /// One of several named choices was picked.
     Pick { name: str, text: str },
-    /// A Windows volume slider moved. `value` is 0.0 to 1.0.
+    /// A system volume slider moved. `value` is 0.0 to 1.0.
     Volume { name: str, value: f32 },
     /// A monitoring level moved. `value` is the device's 0 to 10.
     Monitor { name: str, value: f32 },
     /// Opens the list of choices with this name, or closes it when it is open.
     Menu { name: str },
-    /// A sample rate and bit depth was picked for a Windows endpoint.
+    /// A sample rate and bit depth was picked for an endpoint.
     Format { name: str, text: str },
     Apply { kind: str, name: str },
     /// The text typed into the name box of a kind of preset.
@@ -48,7 +48,7 @@ pub enum Msg {
     Resized { w: f32, h: f32 },
 }
 
-/// The formats a Windows endpoint offers.
+/// The formats an endpoint offers.
 pub struct Offer {
     /// The endpoint's identifier.
     id: str,
@@ -88,7 +88,7 @@ pub struct App {
     /// window is itself talking to the device are lost, so a change made elsewhere at that
     /// moment would go unseen; one more reading shortly after things go quiet catches it.
     recheck: u64,
-    /// The tick at which to hand unused memory back to Windows, or 0.
+    /// The tick at which to hand unused memory back to the system, or 0.
     trim_at: u64,
     /// The window's size in points.
     width: f32,
@@ -272,7 +272,7 @@ priv fn refresh(mut app: App) needs { oca.hid.HidSys } fails { oca.hid.HidError,
     mark(mut app)
 }
 
-/// Reads the Windows side: the endpoints with their volumes, and the formats each offers.
+/// Reads the system's side: the endpoints with their volumes, and the formats each offers.
 priv fn load_endpoints(mut app: App) needs { std.Unsafe, oca.audio.AudioSys } {
     app.endpoints = oca.volume.endpoints()
     app.offers.clear()
@@ -556,7 +556,7 @@ priv fn handle(mut app: App, move msg: Msg) needs { oca.hid.HidSys, std.Unsafe, 
         oca.device.Refused { what, status } => "The device refused '$what': ${oca.proto.status_text(status)}",
         oca.settings.Unknown { name } => "This device has no setting '$name'",
         oca.proto.BadValue { text, want } => "'$text' is not valid here; expected $want",
-        oca.audio.AudioError { op, code } => "Windows audio call $op failed with code $code",
+        oca.audio.AudioError { op, code } => "${oca.host.system()} audio call $op failed with code $code",
         oca.store.Missing { name, .. } => "There is no preset named '$name'",
         oca.store.BadFile { path } => "$path is not a preset file",
         std.sys.IoError { .. } => "A preset file could not be read or written",
@@ -618,7 +618,7 @@ pub fn feature_label(name: str) -> str {
         "indicator-leds-off" => "Indicator lights off",
         "auto-standby" => "Auto standby",
         "usb-audio-2" => "USB Audio 2.0",
-        "volume-sync" => "Volume knob follows Windows",
+        "volume-sync" => "Volume knob follows ${oca.host.system()}",
         _ => setting_label(name),
     }
 }
@@ -677,7 +677,7 @@ pub fn run(tab: u64, software: bool) -> u8 needs { ui.WindowHost, oca.hid.HidSys
         let _ = oca.mem.draw_in_software()
     }
     let app: App = App.new(oca.store.root())
-    app.root_shown = oca.store.shown_root(app.root, std.sys.Env.var_non_empty("APPDATA") ?? "")
+    app.root_shown = oca.store.shown_root(app.root)
     app.tab = tab
     load_presets(mut app)
     connect(mut app)

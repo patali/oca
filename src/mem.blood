@@ -3,10 +3,12 @@
 /// Nearly all the memory the window holds belongs to the graphics driver, and most of that is
 /// only touched while the window starts. Two things help:
 ///
-/// - `trim` hands the pages that are not in use back to Windows. They stay promised to the
-///   program, and come back the moment they are touched, but they stop occupying RAM.
+/// - `trim` hands the pages that are not in use back to the system. On Windows they stay
+///   promised to the program, and come back the moment they are touched, but they stop
+///   occupying RAM. A Mac moves idle pages out by itself, so there only what has been freed is
+///   handed back.
 /// - `draw_in_software` keeps the graphics driver out of the process altogether, at the cost of
-///   the processor doing the drawing.
+///   the processor doing the drawing. Windows only: on a Mac the driver is part of the system.
 namespace oca.mem
 
 /// The handle Windows gives every process for itself.
@@ -23,20 +25,31 @@ pub extern service MemSys {
     priv fn set_working_set_size(process: u64, least: u64, most: u64) -> i32 = "SetProcessWorkingSetSize";
     @target(os: "windows")
     priv fn set_environment_variable(@ptr name: [u16], @ptr value: [u16]) -> i32 = "SetEnvironmentVariableW";
+    @target(os: "macos")
+    priv fn release_free_memory(zone: u64, goal: u64) -> u64 = "malloc_zone_pressure_relief";
 }
 
-/// Hands the memory this program holds but is not using back to Windows. Returns whether
-/// Windows agreed. Cheap enough to call whenever the window has gone quiet: pages that are
+/// Hands the memory this program holds but is not using back to the system. Returns whether
+/// the system took any. Cheap enough to call whenever the window has gone quiet: pages that are
 /// needed again come back as they are touched.
 pub fn trim() -> bool needs { MemSys } {
-    MemSys.set_working_set_size(THIS_PROCESS, EVERYTHING, EVERYTHING) != 0
+    if std.os.target() is .Windows {
+        return MemSys.set_working_set_size(THIS_PROCESS, EVERYTHING, EVERYTHING) != 0
+    } else if std.os.target() is .MacOs {
+        // No zone and no goal: as much as there is, from everywhere.
+        return MemSys.release_free_memory(0u64, 0u64) != 0u64
+    }
+    false
 }
 
 /// Has the window drawn by the processor instead of the graphics card, which keeps the
 /// graphics driver and its memory out of this program. Only has an effect before the window
-/// opens. Returns whether the request could be recorded.
+/// opens. Returns whether the request could be recorded, which it only can on Windows.
 pub fn draw_in_software() -> bool needs { MemSys } {
-    let name: Vec<u16> = std.sys.utf8_to_utf16_nul(SOFTWARE_SWITCH)
-    let value: Vec<u16> = std.sys.utf8_to_utf16_nul("1")
-    MemSys.set_environment_variable(name.view_of(), value.view_of()) != 0
+    if std.os.target() is .Windows {
+        let name: Vec<u16> = std.sys.utf8_to_utf16_nul(SOFTWARE_SWITCH)
+        let value: Vec<u16> = std.sys.utf8_to_utf16_nul("1")
+        return MemSys.set_environment_variable(name.view_of(), value.view_of()) != 0
+    }
+    false
 }

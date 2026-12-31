@@ -1,4 +1,4 @@
-/// The sound card's Windows controls as settings: `speakers-volume`, `speakers-mute` and
+/// The sound card's volume controls in the operating system as settings: `speakers-volume`, `speakers-mute` and
 /// `speakers-format`, `external-mic-volume` and so on, three per playback or recording endpoint.
 namespace oca.volume
 
@@ -141,13 +141,13 @@ priv fn find(endpoints: [oca.audio.Endpoint], name: str, what: str) -> Option<u6
     .None
 }
 
-/// Whether `name` could be one of the Windows settings at all. Lets callers skip asking
-/// Windows for settings that plainly belong to the device.
+/// Whether `name` could be one of the system's settings at all. Lets callers skip asking the
+/// system for settings that plainly belong to the device.
 pub fn is_candidate(name: str) -> bool {
     !name.starts_with("hardware-") && !name.contains("-monitor-") && (name.ends_with("-volume") || name.ends_with("-mute") || name.ends_with("-format"))
 }
 
-/// The sound card's endpoints, or none when Windows cannot be asked.
+/// The sound card's endpoints, or none when the system cannot be asked.
 pub fn endpoints() -> Vec<oca.audio.Endpoint> needs { std.Unsafe, oca.audio.AudioSys } {
     oca.audio.endpoints(OWNER) catch { oca.audio.AudioError { .. } => [] }
 }
@@ -183,7 +183,14 @@ pub fn offers(choices: [oca.audio.Format], wanted: oca.audio.Format) -> bool {
     false
 }
 
-/// Changes the format Windows runs an endpoint at, after checking the endpoint offers it.
+priv fn no_formats() -> str {
+    if std.os.windows() {
+        return "a format the endpoint offers; Windows reports none, which happens when programs are not allowed exclusive use of it"
+    }
+    "a format the endpoint offers; ${oca.host.system()} reports none"
+}
+
+/// Changes the format the system runs an endpoint at, after checking the endpoint offers it.
 /// Does nothing when it runs at that format already.
 pub fn change_format(id: str, text: str) needs { std.Unsafe, oca.audio.AudioSys } fails { oca.audio.AudioError, oca.proto.BadValue } {
     let quality: oca.audio.Quality = oca.audio.quality(id)?
@@ -192,13 +199,13 @@ pub fn change_format(id: str, text: str) needs { std.Unsafe, oca.audio.AudioSys 
         return
     }
     if !offers(quality.choices.view_of(), wanted) {
-        let want: str = if quality.choices.is_empty() { "a format the endpoint offers; Windows reports none, which happens when programs are not allowed exclusive use of it" } else { "one of: ${format_list(quality.choices.view_of())}" }
+        let want: str = if quality.choices.is_empty() { no_formats() } else { "one of: ${format_list(quality.choices.view_of())}" }
         fail oca.proto.BadValue { text: text.clone(), want }
     }
     oca.audio.set_format(id, wanted)?
 }
 
-/// Changes a volume setting and returns what Windows then reports. `None` when `name` is not one.
+/// Changes a volume setting and returns what the system then reports. `None` when `name` is not one.
 pub fn write(name: str, text: str) -> Option<str> needs { std.Unsafe, oca.audio.AudioSys } fails { oca.audio.AudioError, oca.proto.BadValue } {
     if !is_candidate(name) {
         return .None
@@ -224,7 +231,7 @@ pub fn write(name: str, text: str) -> Option<str> needs { std.Unsafe, oca.audio.
 
 /// Mutes the sound card's playback for a moment, so that a brief switch to the other output is
 /// not heard there. Returns the endpoint to hand to `unhush`, or nothing when playback was
-/// already muted or Windows could not be asked.
+/// already muted or the system could not be asked.
 pub fn hush() -> str needs { std.Unsafe, oca.audio.AudioSys } {
     for e in move endpoints() {
         if !e.recording && !e.muted {

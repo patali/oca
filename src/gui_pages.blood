@@ -2,6 +2,8 @@
 namespace oca.gui
 
 /// Height of the microphone equalizer's sliders. The playback equalizer's grow with the window.
+/// How much lower the page header sits on a Mac, clear of the title bar.
+priv const HEADER_DROP: f32 = 12.0
 priv const EQ_H: f32 = 200.0
 /// Height of the cards for Bass and Smart Volume, which hold a second control.
 priv const DEEP_TILE_H: f32 = 226.0
@@ -41,9 +43,16 @@ priv fn draw(app: App, mut v: ui.View<Msg>) {
 // ---------------------------------------------------------------------------------------------
 // The frame
 
+/// Room to leave at the top of the window. On a Mac the window's contents reach up behind the
+/// title bar: its buttons lie over the top left corner, and pressing anywhere else in that
+/// strip moves the window.
+priv fn title_bar(w: f32) -> f32 {
+    if std.os.macos() { w } else { 0.0 }
+}
+
 priv fn sidebar(app: App, mut v: ui.View<Msg>) {
     let k: Look = look()
-    let st: ui.StyleId = v.style(ui.Style { bg: .Some(k.side), pad: ui.Insets { left: 14.0, top: 24.0, right: 14.0, bottom: 16.0 } })
+    let st: ui.StyleId = v.style(ui.Style { bg: .Some(k.side), pad: ui.Insets { left: 14.0, top: 24.0 + title_bar(22.0), right: 14.0, bottom: 16.0 } })
     v.col("side", ui.Box { w: .Fixed { pt: SIDE_W }, h: .Fill, gap: 3.0, style: st }) { mut v =>
         v.row("brand", ui.Box { gap: 11.0, align: .Center, pad: ui.Insets { left: 8.0, top: 0.0, right: 0.0, bottom: 22.0 } }) { mut v =>
             mark_drawing(mut v, "mark", 28.0)
@@ -112,14 +121,14 @@ priv fn page_about(app: App) -> str {
         0u64 => "Effects for the $output. The other output keeps its own.",
         1u64 => "Shapes the sound of the $output.",
         2u64 => "CrystalVoice, voice effects and the microphone's own equalizer.",
-        3u64 => "Windows volumes and formats, and hearing your inputs directly.",
+        3u64 => "${oca.host.system()} volumes and formats, and hearing your inputs directly.",
         4u64 => "The converter's filter, the sound card's options, factory settings.",
         _ => "Everything at once, kept under a name.",
     }
 }
 
 priv fn header(app: App, mut v: ui.View<Msg>) {
-    v.row("header", ui.Box { gap: 16.0, align: .Center, pad: ui.Insets { left: PAGE_PAD, top: 24.0, right: PAGE_PAD, bottom: 18.0 } }) { mut v =>
+    v.row("header", ui.Box { gap: 16.0, align: .Center, pad: ui.Insets { left: PAGE_PAD, top: 24.0 + title_bar(HEADER_DROP), right: PAGE_PAD, bottom: 18.0 } }) { mut v =>
         v.col("titles", ui.Box { gap: 5.0 }) { mut v =>
             page_title(mut v, "title", page_name(app.tab))
             note(mut v, "about", page_about(app))
@@ -155,7 +164,7 @@ priv fn output_switch(app: App, mut v: ui.View<Msg>) {
     }
 }
 
-/// The bar at the bottom: the Windows volume of what plays and of the microphone, and the
+/// The bar at the bottom: the system's volume of what plays and of the microphone, and the
 /// last thing the window has to say.
 priv fn dock(app: App, mut v: ui.View<Msg>) {
     let k: Look = look()
@@ -175,8 +184,8 @@ priv fn dock(app: App, mut v: ui.View<Msg>) {
     }
 }
 
-/// The endpoint the bar at the bottom shows for playing or for recording: the one Windows
-/// uses by default, or the first there is.
+/// The endpoint the bar at the bottom shows for playing or for recording: the one the
+/// system uses by default, or the first there is.
 priv fn dock_endpoint(app: App, recording: bool) -> Option<u64> {
     let first: Option<u64> = .None
     for i in 0..app.endpoints.len() {
@@ -192,7 +201,7 @@ priv fn dock_endpoint(app: App, recording: bool) -> Option<u64> {
     first
 }
 
-/// One Windows endpoint: a button that mutes it, its volume and the volume in figures.
+/// One endpoint: a button that mutes it, its volume and the volume in figures.
 priv fn volume_strip(app: App, mut v: ui.View<Msg>, i: u64, w: f32) {
     let k: Look = look()
     let e: oca.audio.Endpoint = app.endpoints[i].clone()
@@ -576,7 +585,7 @@ priv fn equalizer_page(app: App, mut v: ui.View<Msg>) {
                 }
                 let bands: Vec<str> = oca.proto.eq_bands()
                 // As tall as the window allows, so a big window gives fine control.
-                let room: f32 = app.height - 508.0
+                let room: f32 = app.height - 508.0 - title_bar(HEADER_DROP)
                 eq_panel(app, mut v, "panel", "eq-", bands.view_of(), "eq-preamp", w - CARD_PAD * 2.0 - 2.0, if room < 200.0 { 200.0 } else if room > 400.0 { 400.0 } else { room }, on)
             }
             card(mut v, "tips") { mut v =>
@@ -667,7 +676,7 @@ priv fn place_of(items: [str], wanted: str) -> Option<u64> {
     .None
 }
 
-/// One Windows endpoint on the Mixer page: mute, name, volume, and its sample rate and bit depth.
+/// One endpoint on the Mixer page: mute, name, volume, and its sample rate and bit depth.
 priv fn endpoint_row(app: App, mut v: ui.View<Msg>, i: u64, w: f32) {
     let k: Look = look()
     let e: oca.audio.Endpoint = app.endpoints[i].clone()
@@ -712,7 +721,7 @@ priv fn mixer_page(app: App, mut v: ui.View<Msg>) {
         let w: f32 = page_w(app) - CARD_PAD * 2.0 - 2.0
         card(mut v, "playback") { mut v =>
             title(mut v, "title", "Playback")
-            note(mut v, "about", "What Windows plays through the sound card, and the bit depth and sample rate it is sent at.")
+            note(mut v, "about", "What ${oca.host.system()} plays through the sound card, and the bit depth and sample rate it is sent at.")
             for i in 0..app.endpoints.len() {
                 if !app.endpoints[i].recording {
                     endpoint_row(app, mut v, i, w)
@@ -721,7 +730,7 @@ priv fn mixer_page(app: App, mut v: ui.View<Msg>) {
         }
         card(mut v, "recording") { mut v =>
             title(mut v, "title", "Recording")
-            note(mut v, "about", "The sound card's inputs as programs see them. What U Hear records whatever is playing.")
+            note(mut v, "about", if std.os.windows() { "The sound card's inputs as programs see them. What U Hear records whatever is playing." } else { "The sound card's inputs as programs see them." })
             for i in 0..app.endpoints.len() {
                 if app.endpoints[i].recording {
                     endpoint_row(app, mut v, i, w)
@@ -730,7 +739,7 @@ priv fn mixer_page(app: App, mut v: ui.View<Msg>) {
         }
         if app.endpoints.is_empty() {
             card(mut v, "none") { mut v =>
-                note(mut v, "text", "Windows reports no active endpoints for the sound card.")
+                note(mut v, "text", "${oca.host.system()} reports no active endpoints for the sound card.")
             }
         }
         card(mut v, "monitor") { mut v =>
@@ -843,14 +852,16 @@ priv fn profiles_page(app: App, mut v: ui.View<Msg>) {
                 v.row("line", ui.Box { gap: 16.0, align: .Center }) { mut v =>
                     v.col("words", ui.Box { gap: 4.0 }) { mut v =>
                         title(mut v, "title", "Creative App presets")
-                        note(mut v, "what", "If the Creative App is installed, its sound modes, equalizer presets, voice effects and microphone presets can be copied in. Presets you already have are left alone.")
+                        note(mut v, "what", if std.os.windows() { "If the Creative App is installed, its sound modes, equalizer presets, voice effects and microphone presets can be copied in. Presets you already have are left alone." } else { "Sound modes, equalizer presets and voice effects can be copied in from a Windows PC: copy the Creative App's SB1900 folder over and run 'oca import' followed by that folder. Presets you already have are left alone." })
                     }
-                    button(mut v, "import", "Import", .Primary, Msg.Import)
+                    if std.os.windows() {
+                        button(mut v, "import", "Import", .Primary, Msg.Import)
+                    }
                 }
             }
             card(mut v, "terminal") { mut v =>
                 title(mut v, "title", "From the command line")
-                note(mut v, "what", "Everything here can be scripted with oca.exe: for example 'oca profile gaming --both' in a shortcut or a scheduled task. Run 'oca' on its own for the list of commands.")
+                note(mut v, "what", "Everything here can be scripted with ${oca.host.program()}: for example 'oca profile gaming --both' in a shortcut or a scheduled task. Run 'oca' on its own for the list of commands.")
             }
         }
     }

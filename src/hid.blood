@@ -1,8 +1,9 @@
-/// Windows HID transport: finds HID device interfaces and exchanges raw reports with them.
+/// HID transport: finds HID device interfaces and exchanges raw reports with them. Every read is
+/// bounded by a timeout, so a silent device can never hang the caller.
 ///
-/// Pure Blood over `cfgmgr32.dll` (enumeration), `hid.dll` (capabilities) and `kernel32.dll`
-/// (overlapped file I/O). Every read is bounded by a timeout, so a silent device can never hang
-/// the caller.
+/// This file holds what the rest of the program uses, and the Windows side: pure Blood over
+/// `cfgmgr32.dll` (enumeration), `hid.dll` (capabilities) and `kernel32.dll` (overlapped file
+/// I/O). The Mac side is in `hid_mac.blood`.
 namespace oca.hid
 
 /// Non-null Win32 pointer or handle crossing the FFI boundary as an LLVM `ptr`.
@@ -43,6 +44,9 @@ priv const HIDP_CAPS_U16S: u64 = 32u64
 pub const ACCESS_QUERY: u32 = 0u32
 pub const ACCESS_READ: u32 = 0x8000_0000u32
 pub const ACCESS_READ_WRITE: u32 = 0xC000_0000u32
+/// The `HidError.code` for a device that has dropped off the bus, on every system: Win32
+/// `ERROR_DEVICE_NOT_CONNECTED`.
+pub const NOT_CONNECTED: u32 = 1167u32
 
 pub extern service HidSys {
     @target(os: "windows")
@@ -99,21 +103,82 @@ pub extern service HidSys {
     priv fn last_error() -> u32 = "GetLastError";
     @target(os: "windows")
     priv fn sleep(ms: u32) = "Sleep";
+
+    // IOKit and CoreFoundation. Objects cross as plain addresses, and `CFIndex` is an `i64`.
+    @target(os: "macos")
+    priv fn io_matching(@ptr class_name: [u8]) -> u64 = "IOServiceMatching";
+    @target(os: "macos")
+    priv fn io_matching_id(id: u64) -> u64 = "IORegistryEntryIDMatching";
+    @target(os: "macos")
+    priv fn io_services(port: u32, matching: u64, mut entries: u32) -> i32 = "IOServiceGetMatchingServices";
+    @target(os: "macos")
+    priv fn io_service(port: u32, matching: u64) -> u32 = "IOServiceGetMatchingService";
+    @target(os: "macos")
+    priv fn io_next(entries: u32) -> u32 = "IOIteratorNext";
+    @target(os: "macos")
+    priv fn io_release(object: u32) -> i32 = "IOObjectRelease";
+    @target(os: "macos")
+    priv fn io_entry_id(entry: u32, mut id: u64) -> i32 = "IORegistryEntryGetRegistryEntryID";
+    @target(os: "macos")
+    priv fn io_property(entry: u32, key: u64, allocator: u64, options: u32) -> u64 = "IORegistryEntryCreateCFProperty";
+    @target(os: "macos")
+    priv fn hid_create(allocator: u64, service: u32) -> u64 = "IOHIDDeviceCreate";
+    @target(os: "macos")
+    priv fn hid_open(device: u64, options: u32) -> i32 = "IOHIDDeviceOpen";
+    @target(os: "macos")
+    priv fn hid_close(device: u64, options: u32) -> i32 = "IOHIDDeviceClose";
+    @target(os: "macos")
+    priv fn hid_set_report(device: u64, kind: u32, id: i64, @ptr report: [u8], len: i64) -> i32 = "IOHIDDeviceSetReport";
+    @target(os: "macos")
+    priv fn hid_on_report(device: u64, buffer: u64, len: i64, callback: fn(u64, i32, u64, u32, u32, [u8]) -> (), context: u64) = "IOHIDDeviceRegisterInputReportCallback";
+    @target(os: "macos")
+    priv fn hid_on_removal(device: u64, callback: fn(u64, i32, u64) -> (), context: u64) = "IOHIDDeviceRegisterRemovalCallback";
+    @target(os: "macos")
+    priv fn hid_schedule(device: u64, run_loop: u64, mode: u64) = "IOHIDDeviceScheduleWithRunLoop";
+    @target(os: "macos")
+    priv fn hid_unschedule(device: u64, run_loop: u64, mode: u64) = "IOHIDDeviceUnscheduleFromRunLoop";
+    @target(os: "macos")
+    priv fn loop_current() -> u64 = "CFRunLoopGetCurrent";
+    @target(os: "macos")
+    priv fn loop_run(mode: u64, seconds: f64, one_source: u8) -> i32 = "CFRunLoopRunInMode";
+    @target(os: "macos")
+    priv fn cf_string(allocator: u64, @ptr bytes: [u8], len: i64, encoding: u32, external: u8) -> u64 = "CFStringCreateWithBytes";
+    @target(os: "macos")
+    priv fn cf_type(object: u64) -> u64 = "CFGetTypeID";
+    @target(os: "macos")
+    priv fn cf_number_type() -> u64 = "CFNumberGetTypeID";
+    @target(os: "macos")
+    priv fn cf_number(number: u64, kind: i64, mut value: i64) -> u8 = "CFNumberGetValue";
+    @target(os: "macos")
+    priv fn cf_data(allocator: u64, capacity: i64) -> u64 = "CFDataCreateMutable";
+    @target(os: "macos")
+    priv fn cf_data_resize(data: u64, len: i64) = "CFDataSetLength";
+    @target(os: "macos")
+    priv fn cf_data_bytes(data: u64) -> u64 = "CFDataGetMutableBytePtr";
+    @target(os: "macos")
+    priv fn cf_release(object: u64) = "CFRelease";
+    @target(os: "macos")
+    priv fn usleep(us: u32) -> i32 = "usleep";
 }
 
 /// Blocks the calling thread for `ms` milliseconds.
 pub fn sleep_ms(ms: u32) needs { HidSys } {
-    HidSys.sleep(ms)
+    if std.os.target() is .Windows {
+        HidSys.sleep(ms)
+    } else if std.os.target() is .MacOs {
+        let _ = HidSys.usleep(ms * 1000u32)
+    }
 }
 
-/// A Windows call failed. `code` is the Win32 error (or `CONFIGRET` / `NTSTATUS` for the
-/// enumeration and capability calls).
+/// A system call failed. `code` is `NOT_CONNECTED` when the device has gone; otherwise it is the
+/// Win32 error (or `CONFIGRET` / `NTSTATUS` for the enumeration and capability calls), or on a
+/// Mac the `IOReturn`.
 pub struct HidError {
     op: str,
     code: u32,
 }
 
-/// One HID top-level collection of a device, as Windows exposes it.
+/// One HID interface of a device, as the system exposes it.
 pub struct Interface {
     path: str,
     usage_page: u16,
@@ -127,10 +192,80 @@ pub struct Interface {
 @derive(Copy)
 pub struct Device {
     handle: u64,
+    /// On Windows the event that finished reads and writes signal; on a Mac the inbox.
     event: u64,
     in_len: u64,
     out_len: u64,
+    /// Mac only: where the system writes reports, and the run loop mode they arrive in.
+    buffer: u64 = 0u64,
+    mode: u64 = 0u64,
 }
+
+/// The HID interfaces of the USB device with this vendor and product number. Interfaces that
+/// cannot be asked what they are get left out.
+pub fn find(vendor: u16, product: u16) -> Vec<Interface> needs { HidSys } fails { HidError } {
+    if std.os.target() is .Windows {
+        return win_find(usb_words(vendor, product))?
+    } else if std.os.target() is .MacOs {
+        return mac_find(vendor, product)?
+    }
+    []
+}
+
+/// Opens an interface found by `find` for report I/O. A Mac makes no use of `access`.
+pub fn open(info: Interface, access: u32) -> Device needs { HidSys } fails { HidError } {
+    if std.os.target() is .Windows {
+        return win_open(info, access)?
+    } else if std.os.target() is .MacOs {
+        return mac_open(info)?
+    }
+    fail HidError { op: "open", code: NOT_CONNECTED }
+}
+
+pub fn close(dev: Device) needs { HidSys } {
+    if std.os.target() is .Windows {
+        win_close(dev)
+    } else if std.os.target() is .MacOs {
+        mac_close(dev)
+    }
+}
+
+/// Reads one input report into `buf` (at least `dev.in_len` bytes; byte 0 is the report ID).
+/// Returns the number of bytes received, or 0 if nothing arrived within `timeout_ms`.
+pub fn read_report(dev: Device, mut buf: Vec<u8>, mut ov: Vec<u64>, timeout_ms: u32) -> u64 needs { HidSys } fails { HidError } {
+    if std.os.target() is .Windows {
+        return win_read(dev, mut buf, mut ov, timeout_ms)?
+    } else if std.os.target() is .MacOs {
+        return mac_read(dev, mut buf, timeout_ms)?
+    }
+    0u64
+}
+
+/// Writes one output report (exactly `dev.out_len` bytes; byte 0 is the report ID).
+/// Returns the number of bytes accepted, or 0 if the device did not take it in time, which on
+/// Windows is `timeout_ms`.
+pub fn write_report(dev: Device, report: [u8], mut ov: Vec<u64>, timeout_ms: u32) -> u64 needs { HidSys } fails { HidError } {
+    if std.os.target() is .Windows {
+        return win_write(dev, report, mut ov, timeout_ms)?
+    } else if std.os.target() is .MacOs {
+        return mac_write(dev, report)?
+    }
+    0u64
+}
+
+/// How Windows writes USB numbers in interface paths: `vid_041e&pid_329b`.
+priv fn usb_words(vendor: u16, product: u16) -> str {
+    "vid_${hex4(vendor)}&pid_${hex4(product)}"
+}
+
+priv fn hex4(n: u16) -> str {
+    let out: Vec<u8> = []
+    out.push_hex(n.to_u64(), 4u64, .Lower)
+    std.text.from_utf8(out) ?? ""
+}
+
+// ---------------------------------------------------------------------------------------------
+// Windows
 
 /// `GUID_DEVINTERFACE_HID` `{4d1e55b2-f16f-11cf-88cb-001111000030}` in memory order.
 priv fn hid_class_guid() -> Vec<u8> {
@@ -141,7 +276,7 @@ priv fn hid_class_guid() -> Vec<u8> {
 }
 
 /// Device-interface paths of every HID collection that is currently present.
-pub fn interface_paths() -> Vec<str> needs { HidSys } fails { HidError } {
+priv fn interface_paths() -> Vec<str> needs { HidSys } fails { HidError } {
     let guid: Vec<u8> = hid_class_guid()
     let len: u32 = 0u32
     let cr: u32 = HidSys.cm_list_size(mut len, guid.view_of(), .None, CM_PRESENT)
@@ -177,7 +312,7 @@ pub fn interface_paths() -> Vec<str> needs { HidSys } fails { HidError } {
 }
 
 /// Opens a device-interface path for overlapped I/O and returns the raw handle.
-pub fn open_handle(path: str, access: u32) -> u64 needs { HidSys } fails { HidError } {
+priv fn open_handle(path: str, access: u32) -> u64 needs { HidSys } fails { HidError } {
     let wide: Vec<u16> = std.sys.utf8_to_utf16_nul(path)
     let h: u64 = HidSys.create_file(wide.view_of(), access, SHARE_READ_WRITE, .None, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, 0u64)
     let code: u32 = if h == INVALID_HANDLE { HidSys.last_error() } else { 0u32 }
@@ -188,7 +323,7 @@ pub fn open_handle(path: str, access: u32) -> u64 needs { HidSys } fails { HidEr
     h
 }
 
-pub fn close_handle(handle: u64) needs { HidSys } {
+priv fn close_handle(handle: u64) needs { HidSys } {
     let _ = HidSys.close_handle(handle)
 }
 
@@ -219,7 +354,7 @@ priv fn read_caps(handle: u64, path: str) -> Interface needs { HidSys } fails { 
 
 /// HID collections whose path contains `needle` (lower-case, e.g. `"vid_041e&pid_329b"`).
 /// Collections that cannot be opened even for a capability query are skipped.
-pub fn find(needle: str) -> Vec<Interface> needs { HidSys } fails { HidError } {
+priv fn win_find(needle: str) -> Vec<Interface> needs { HidSys } fails { HidError } {
     let found: Vec<Interface> = []
     let paths: Vec<str> = interface_paths()?
     for path in paths {
@@ -238,8 +373,7 @@ pub fn find(needle: str) -> Vec<Interface> needs { HidSys } fails { HidError } {
     found
 }
 
-/// Opens a collection found by `find` for report I/O.
-pub fn open(info: Interface, access: u32) -> Device needs { HidSys } fails { HidError } {
+priv fn win_open(info: Interface, access: u32) -> Device needs { HidSys } fails { HidError } {
     let handle: u64 = open_handle(info.path, access)?
     let event: u64 = HidSys.create_event(.None, 1i32, 0i32, .None)
     if event == 0u64 {
@@ -250,12 +384,13 @@ pub fn open(info: Interface, access: u32) -> Device needs { HidSys } fails { Hid
     Device { handle, event, in_len: info.in_len.to_u64(), out_len: info.out_len.to_u64() }
 }
 
-pub fn close(dev: Device) needs { HidSys } {
+priv fn win_close(dev: Device) needs { HidSys } {
     close_handle(dev.event)
     close_handle(dev.handle)
 }
 
-/// A zeroed `OVERLAPPED` for `read_report` / `write_report`. Reuse one per device.
+/// A zeroed `OVERLAPPED` for `read_report` / `write_report`. Reuse one per device. A Mac makes
+/// no use of it.
 pub fn new_overlapped() -> Vec<u64> {
     Vec.filled(OVERLAPPED_U64S, 0u64)
 }
@@ -312,9 +447,7 @@ priv fn finish(dev: Device, op: str, started: i32, mut ov: Vec<u64>, timeout_ms:
     got.to_u64()
 }
 
-/// Reads one input report into `buf` (at least `dev.in_len` bytes; byte 0 is the report ID).
-/// Returns the number of bytes received, or 0 if nothing arrived within `timeout_ms`.
-pub fn read_report(dev: Device, mut buf: Vec<u8>, mut ov: Vec<u64>, timeout_ms: u32) -> u64 needs { HidSys } fails { HidError } {
+priv fn win_read(dev: Device, mut buf: Vec<u8>, mut ov: Vec<u64>, timeout_ms: u32) -> u64 needs { HidSys } fails { HidError } {
     arm_overlapped(dev, mut ov)
     let none_read: Option<WinU32Out> = .None
     let started: i32 = {
@@ -327,9 +460,7 @@ pub fn read_report(dev: Device, mut buf: Vec<u8>, mut ov: Vec<u64>, timeout_ms: 
     n
 }
 
-/// Writes one output report (exactly `dev.out_len` bytes; byte 0 is the report ID).
-/// Returns the number of bytes accepted, or 0 if the device did not take it within `timeout_ms`.
-pub fn write_report(dev: Device, report: [u8], mut ov: Vec<u64>, timeout_ms: u32) -> u64 needs { HidSys } fails { HidError } {
+priv fn win_write(dev: Device, report: [u8], mut ov: Vec<u64>, timeout_ms: u32) -> u64 needs { HidSys } fails { HidError } {
     arm_overlapped(dev, mut ov)
     let none_written: Option<WinU32Out> = .None
     let started: i32 = {
@@ -339,4 +470,8 @@ pub fn write_report(dev: Device, report: [u8], mut ov: Vec<u64>, timeout_ms: u32
     let n: u64 = finish(dev, "WriteFile", started, mut ov, timeout_ms)?
     let _keep: u64 = ov.len() + report.len()
     n
+}
+
+test "writes USB numbers as Windows does" {
+    assert usb_words(0x041eu16, 0x329bu16) == "vid_041e&pid_329b"
 }

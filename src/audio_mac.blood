@@ -1,0 +1,460 @@
+/// The Mac side of `oca.audio`: the same endpoints, volumes and formats, over CoreAudio.
+///
+/// CoreAudio knows devices where Windows knows endpoints. A device can play and record at once,
+/// so each direction it has counts as one endpoint here. Everything about a device is a
+/// property, addressed by three numbers: which property, which direction, and which channel
+/// (0 for the device as a whole).
+namespace oca.audio
+
+/// `kAudioObjectSystemObject`.
+priv const SYSTEM_OBJECT: u32 = 1u32
+priv const FORMAT_IS_FLOAT: u32 = 1u32
+/// Set on formats that shut other programs out of the device.
+priv const FORMAT_IS_EXCLUSIVE: u32 = 64u32
+/// `kAudioDeviceUnsupportedFormatError`, which is `!dat`.
+priv const MAC_UNSUPPORTED_FORMAT: i32 = 0x2164_6174i32
+/// `kAudioHardwareUnknownPropertyError`, which is `who?`.
+priv const MAC_NO_PROPERTY: i32 = 0x7768_6f3fi32
+/// `kAudioHardwareBadDeviceError`, which is `!dev`.
+priv const MAC_NO_DEVICE: i32 = 0x2164_6576i32
+/// `kCFStringEncodingUTF8`.
+priv const TEXT_UTF8: u32 = 0x0800_0100u32
+priv const PLAYS: str = "outp"
+priv const RECORDS: str = "inpt"
+
+/// CoreAudio's `AudioStreamBasicDescription`.
+@derive(Copy)
+@repr(C)
+priv struct StreamFormat {
+    rate: f64,
+    kind: u32,
+    flags: u32,
+    packet_bytes: u32,
+    packet_frames: u32,
+    frame_bytes: u32,
+    channels: u32,
+    bits: u32,
+    reserved: u32,
+}
+
+/// CoreAudio's `AudioStreamRangedDescription`: a format, and the sample rates it comes in.
+@derive(Copy)
+@repr(C)
+priv struct RangedFormat {
+    format: StreamFormat,
+    least: f64,
+    most: f64,
+}
+
+priv const STREAM_FORMAT_BYTES: u64 = 40u64
+priv const RANGED_FORMAT_BYTES: u64 = 56u64
+
+/// The number CoreAudio gives a four-letter name.
+priv fn code(name: [u8]) -> u32 {
+    (name[0u64].to_u32() << 24u32) | (name[1u64].to_u32() << 16u32) | (name[2u64].to_u32() << 8u32) | name[3u64].to_u32()
+}
+
+priv fn address(property: str, scope: str, channel: u32) -> Vec<u32> {
+    [code(property), code(scope), channel]
+}
+
+priv fn system_address(property: str) -> Vec<u32> {
+    address(property, "glob", 0u32)
+}
+
+priv fn mac_checked(op: str, result: i32) fails { AudioError } {
+    if result != 0i32 {
+        fail AudioError { op: op.clone(), code: result }
+    }
+}
+
+priv fn has(object: u32, at: [u32]) -> bool needs { AudioSys } {
+    AudioSys.ca_has(object, at) != 0u8
+}
+
+/// How many bytes a property takes, or 0 when it cannot be read.
+priv fn size_of_property(object: u32, at: [u32]) -> u32 needs { AudioSys } {
+    let size: u32 = 0u32
+    if AudioSys.ca_size(object, at, 0u32, 0u64, mut size) == 0i32 { size } else { 0u32 }
+}
+
+/// A property that is a list of numbers, such as the devices or a device's streams.
+priv fn numbers(object: u32, at: [u32]) -> Vec<u32> needs { AudioSys } {
+    let size: u32 = size_of_property(object, at)
+    if size < 4u32 {
+        return []
+    }
+    let out: Vec<u32> = Vec.filled((size / 4u32).to_u64(), 0u32)
+    let result: i32 = {
+        let s: [u32] = out.slice_mut(0u64, out.len())
+        AudioSys.ca_get_numbers(object, at, 0u32, 0u64, mut size, mut s)
+    }
+    if result != 0i32 {
+        return []
+    }
+    // Fewer can come back than were announced, when a device has just gone away.
+    let got: u64 = (size / 4u32).to_u64()
+    let kept: Vec<u32> = []
+    for i in 0..(if got < out.len() { got } else { out.len() }) {
+        kept.push(out[i])
+    }
+    kept
+}
+
+priv fn number(object: u32, at: [u32]) -> Option<u32> needs { AudioSys } {
+    let all: Vec<u32> = numbers(object, at)
+    if all.is_empty() { .None } else { .Some(all[0u64]) }
+}
+
+/// A property that is a text, or nothing when there is none.
+priv fn mac_text(object: u32, property: str) -> str needs { AudioSys } {
+    let size: u32 = 8u32
+    let held: u64 = 0u64
+    let at: Vec<u32> = system_address(property)
+    if AudioSys.ca_get_object(object, at.view_of(), 0u32, 0u64, mut size, mut held) != 0i32 || held == 0u64 {
+        return ""
+    }
+    let room: u64 = 1024u64
+    let buf: Vec<u8> = Vec.filled(room, 0u8)
+    let ok: u8 = {
+        let s: [u8] = buf.slice_mut(0u64, room)
+        AudioSys.cf_text(held, mut s, room.to_i64(), TEXT_UTF8)
+    }
+    AudioSys.cf_release(held)
+    if ok == 0u8 {
+        return ""
+    }
+    let out: Vec<u8> = []
+    for b in buf {
+        if b == 0u8 {
+            break
+        }
+        out.push(b)
+    }
+    std.text.from_utf8(out) ?? ""
+}
+
+/// Where a level or a mute can be read and set: once for the whole device if it can, or else
+/// for each of its channels. Empty when the device has none.
+priv fn controls(device: u32, scope: str, property: str) -> Vec<Vec<u32>> needs { AudioSys } {
+    let whole: Vec<u32> = address(property, scope, 0u32)
+    if has(device, whole.view_of()) {
+        return [whole]
+    }
+    let out: Vec<Vec<u32>> = []
+    for channel in 1u32..9u32 {
+        let one: Vec<u32> = address(property, scope, channel)
+        if has(device, one.view_of()) {
+            out.push(one)
+        }
+    }
+    out
+}
+
+/// Where the volume is set. `vmvc` is the level the Mac's own volume keys move, which keeps the
+/// balance between the channels; not every device has it.
+priv fn level_controls(device: u32, scope: str) -> Vec<Vec<u32>> needs { AudioSys } {
+    let system: Vec<u32> = address("vmvc", scope, 0u32)
+    if has(device, system.view_of()) {
+        return [system]
+    }
+    controls(device, scope, "volm")
+}
+
+priv fn level_at(device: u32, at: [u32]) -> Option<f32> needs { AudioSys } {
+    let size: u32 = 4u32
+    let value: f32 = 0.0f32
+    if AudioSys.ca_get_level(device, at, 0u32, 0u64, mut size, mut value) == 0i32 { .Some(value) } else { .None }
+}
+
+/// The average of a level over its channels.
+priv fn average(device: u32, places: [Vec<u32>]) -> Option<f32> needs { AudioSys } {
+    let sum: f32 = 0.0f32
+    let n: f32 = 0.0f32
+    for at in places {
+        if level_at(device, at.view_of()) is .Some(level) {
+            sum += level
+            n += 1.0f32
+        }
+    }
+    if n == 0.0f32 { .None } else { .Some(sum / n) }
+}
+
+/// The first stream of a device in one direction: what its format belongs to.
+priv fn stream_of(device: u32, scope: str) -> Option<u32> needs { AudioSys } {
+    number(device, address("stm#", scope, 0u32).view_of())
+}
+
+priv fn blank_format() -> StreamFormat {
+    StreamFormat { rate: 0.0f64, kind: 0u32, flags: 0u32, packet_bytes: 0u32, packet_frames: 0u32, frame_bytes: 0u32, channels: 0u32, bits: 0u32, reserved: 0u32 }
+}
+
+/// The format the hardware runs a stream at.
+priv fn stream_format(stream: u32) -> Option<StreamFormat> needs { AudioSys } {
+    let size: u32 = STREAM_FORMAT_BYTES.to_u32()
+    let out: Vec<StreamFormat> = [blank_format()]
+    let at: Vec<u32> = system_address("pft ")
+    let result: i32 = {
+        let s: [StreamFormat] = out.slice_mut(0u64, 1u64)
+        AudioSys.ca_get_format(stream, at.view_of(), 0u32, 0u64, mut size, mut s)
+    }
+    if result == 0i32 { .Some(out[0u64]) } else { .None }
+}
+
+/// The formats the hardware can run a stream at.
+priv fn stream_formats(stream: u32) -> Vec<RangedFormat> needs { AudioSys } {
+    let at: Vec<u32> = system_address("pfta")
+    let size: u32 = size_of_property(stream, at.view_of())
+    let count: u64 = size.to_u64() / RANGED_FORMAT_BYTES
+    if count == 0u64 {
+        return []
+    }
+    let out: Vec<RangedFormat> = Vec.filled(count, RangedFormat { format: blank_format(), least: 0.0f64, most: 0.0f64 })
+    let result: i32 = {
+        let s: [RangedFormat] = out.slice_mut(0u64, count)
+        AudioSys.ca_get_formats(stream, at.view_of(), 0u32, 0u64, mut size, mut s)
+    }
+    if result == 0i32 { out } else { [] }
+}
+
+priv fn mac_format(f: StreamFormat) -> Format {
+    Format { rate: (f.rate + 0.5f64).to_u32(), bits: (f.bits & 0xffffu32).to_u16(), channels: (f.channels & 0xffffu32).to_u16() }
+}
+
+/// Whether a format the hardware has is this bit depth and sample rate, for as many channels.
+priv fn fits(f: RangedFormat, rate: u32, bits: u16, channels: u32) -> bool {
+    let r: f64 = rate.to_f64()
+    f.format.kind == code("lpcm") && (f.format.flags & FORMAT_IS_FLOAT) == 0u32 && f.format.bits == bits.to_u32() && f.format.channels == channels && r >= f.least - 0.5f64 && r <= f.most + 0.5f64
+}
+
+/// The hardware format to use for this bit depth and sample rate. One that lets other programs
+/// use the device too is taken first.
+priv fn best_fit(all: [RangedFormat], rate: u32, bits: u16, channels: u32) -> Option<StreamFormat> {
+    let exclusive: Option<StreamFormat> = .None
+    for f in all {
+        if fits(f, rate, bits, channels) {
+            let found: StreamFormat = StreamFormat { rate: rate.to_f64(), ..f.format }
+            if (f.format.flags & FORMAT_IS_EXCLUSIVE) == 0u32 {
+                return .Some(found)
+            }
+            if exclusive is .None {
+                exclusive = .Some(found)
+            }
+        }
+    }
+    exclusive
+}
+
+/// The bit depths and sample rates in `all`, lowest sample rate first.
+priv fn mac_choices(all: [RangedFormat], channels: u32) -> Vec<Format> {
+    let out: Vec<Format> = []
+    for rate in move rates() {
+        for bits in move depths() {
+            if best_fit(all, rate, bits, channels) is .Some(_) {
+                out.push(Format { rate, bits, channels: (channels & 0xffffu32).to_u16() })
+            }
+        }
+    }
+    out
+}
+
+/// What to call one direction of a device: what its name says besides the sound card's, or the
+/// names Windows uses for the usual two.
+priv fn mac_name(device: str, owner: str, recording: bool) -> str {
+    let rest: str = std.text.trim(std.text.replace(device, owner, ""))
+    if !rest.is_empty() {
+        return rest
+    }
+    if recording { "External Mic" } else { "Speakers" }
+}
+
+/// `name`, with a number after it when another endpoint has the name already.
+priv fn unused_name(taken: [Endpoint], name: str) -> str {
+    let wanted: str = name.clone()
+    let n: u64 = 2u64
+    loop {
+        let free: bool = true
+        for e in taken {
+            if e.name == wanted {
+                free = false
+            }
+        }
+        if free {
+            return wanted
+        }
+        wanted = "$name $n"
+        n += 1u64
+    }
+}
+
+/// An endpoint's identifier: the device's own, then the direction.
+priv fn mac_endpoint_id(device: u32, scope: str) -> str needs { AudioSys } {
+    "${mac_text(device, "uid ")}|$scope"
+}
+
+priv fn mac_endpoints(owner: str) -> Vec<Endpoint> needs { AudioSys } {
+    let out: Vec<Endpoint> = []
+    let devices: Vec<u32> = numbers(SYSTEM_OBJECT, system_address("dev#").view_of())
+    let scopes: Vec<str> = [PLAYS, RECORDS]
+    for scope in scopes {
+        let recording: bool = scope == RECORDS
+        let default: u32 = number(SYSTEM_OBJECT, system_address(if recording { "dIn " } else { "dOut" }).view_of()) ?? 0u32
+        for device in devices {
+            let device_name: str = mac_text(device, "lnam")
+            if !device_name.contains(owner) {
+                continue
+            }
+            let .Some(stream) = stream_of(device, scope) else {
+                continue
+            }
+            // A device without a volume of its own plays at full level.
+            let volume: f32 = average(device, level_controls(device, scope).view_of()) ?? 1.0f32
+            let decibels: f32 = average(device, controls(device, scope, "vold").view_of()) ?? 0.0f32
+            let muted: bool = false
+            for at in move controls(device, scope, "mute") {
+                if number(device, at.view_of()) is .Some(m) && m != 0u32 {
+                    muted = true
+                }
+            }
+            let format: Format = if stream_format(stream) is .Some(f) { mac_format(f) } else { Format {} }
+            let name: str = unused_name(out.view_of(), mac_name(device_name, owner, recording))
+            out.push(Endpoint { id: mac_endpoint_id(device, scope), name, recording, volume, decibels, muted, is_default: device == default, format })
+        }
+    }
+    out
+}
+
+/// A device in one direction.
+priv struct Side {
+    device: u32,
+    scope: str,
+}
+
+/// The device and direction an endpoint's identifier stands for.
+priv fn side_of(id: str) -> Side needs { AudioSys } fails { AudioError } {
+    for device in move numbers(SYSTEM_OBJECT, system_address("dev#").view_of()) {
+        if mac_endpoint_id(device, PLAYS) == id {
+            return Side { device, scope: PLAYS }
+        }
+        if mac_endpoint_id(device, RECORDS) == id {
+            return Side { device, scope: RECORDS }
+        }
+    }
+    fail AudioError { op: "kAudioHardwarePropertyDevices", code: MAC_NO_DEVICE }
+}
+
+priv fn mac_set_volume(id: str, volume: f32) needs { AudioSys } fails { AudioError } {
+    let side: Side = side_of(id)?
+    let places: Vec<Vec<u32>> = level_controls(side.device, side.scope)
+    if places.is_empty() {
+        fail AudioError { op: "kAudioDevicePropertyVolumeScalar", code: MAC_NO_PROPERTY }
+    }
+    let level: Vec<f32> = [std.f32.clamp(volume, 0.0f32, 1.0f32)]
+    for at in places {
+        mac_checked("kAudioDevicePropertyVolumeScalar", AudioSys.ca_set_level(side.device, at.view_of(), 0u32, 0u64, 4u32, level.view_of()))?
+    }
+}
+
+priv fn mac_set_mute(id: str, muted: bool) needs { AudioSys } fails { AudioError } {
+    let side: Side = side_of(id)?
+    let places: Vec<Vec<u32>> = controls(side.device, side.scope, "mute")
+    if places.is_empty() {
+        fail AudioError { op: "kAudioDevicePropertyMute", code: MAC_NO_PROPERTY }
+    }
+    let flag: Vec<u32> = [if muted { 1u32 } else { 0u32 }]
+    for at in places {
+        mac_checked("kAudioDevicePropertyMute", AudioSys.ca_set_numbers(side.device, at.view_of(), 0u32, 0u64, 4u32, flag.view_of()))?
+    }
+}
+
+priv fn mac_quality(id: str) -> Quality needs { AudioSys } fails { AudioError } {
+    let side: Side = side_of(id)?
+    let .Some(stream) = stream_of(side.device, side.scope) else {
+        return Quality { current: Format {}, choices: [] }
+    }
+    let .Some(now) = stream_format(stream) else {
+        return Quality { current: Format {}, choices: [] }
+    }
+    Quality { current: mac_format(now), choices: mac_choices(stream_formats(stream).view_of(), now.channels) }
+}
+
+/// Changes the format the hardware runs at, as Audio MIDI Setup does.
+priv fn mac_set_format(id: str, wanted: Format) needs { AudioSys } fails { AudioError } {
+    let op: str = "kAudioStreamPropertyPhysicalFormat"
+    let side: Side = side_of(id)?
+    let .Some(stream) = stream_of(side.device, side.scope) else {
+        fail AudioError { op, code: MAC_UNSUPPORTED_FORMAT }
+    }
+    let .Some(now) = stream_format(stream) else {
+        fail AudioError { op, code: MAC_NO_PROPERTY }
+    }
+    let .Some(format) = best_fit(stream_formats(stream).view_of(), wanted.rate, wanted.bits, now.channels) else {
+        fail AudioError { op, code: MAC_UNSUPPORTED_FORMAT }
+    }
+    let at: Vec<u32> = system_address("pft ")
+    let chosen: Vec<StreamFormat> = [format]
+    mac_checked(op, AudioSys.ca_set_format(stream, at.view_of(), 0u32, 0u64, STREAM_FORMAT_BYTES.to_u32(), chosen.view_of()))?
+    // The hardware changes over in its own time. Wait for it, so that whoever asks next is told
+    // the new format.
+    for _ in 0u64..40u64 {
+        if stream_format(stream) is .Some(f) {
+            let reached: Format = mac_format(f)
+            if reached.rate == wanted.rate && reached.bits == wanted.bits {
+                return
+            }
+        }
+        let _ = AudioSys.usleep(50_000u32)
+    }
+}
+
+/// Integer samples as a USB sound card offers them, for the tests.
+priv fn sample_format(bits: u32, least: f64, most: f64, flags: u32) -> RangedFormat {
+    let frame: u32 = (if bits == 16u32 { 2u32 } else { 4u32 }) * 2u32
+    RangedFormat { format: StreamFormat { rate: least, kind: code("lpcm"), flags, packet_bytes: frame, packet_frames: 1u32, frame_bytes: frame, channels: 2u32, bits, reserved: 0u32 }, least, most }
+}
+
+test "turns four-letter names into CoreAudio's numbers" {
+    // As the CoreAudio headers have them: 'dev#', 'lpcm', and 'who?' for an unknown property.
+    assert code("dev#") == 0x64657623u32
+    assert code("lpcm") == 0x6c70636du32
+    assert code("who?") == MAC_NO_PROPERTY.to_u32()
+    assert address("volm", PLAYS, 2u32) == [0x766f6c6du32, 0x6f757470u32, 2u32]
+}
+
+test "lists what the hardware offers, lowest sample rate first" {
+    let all: Vec<RangedFormat> = [
+        sample_format(24u32, 96000.0f64, 96000.0f64, 4u32),
+        sample_format(16u32, 44100.0f64, 48000.0f64, 4u32),
+        sample_format(24u32, 48000.0f64, 48000.0f64, 4u32),
+        sample_format(32u32, 48000.0f64, 48000.0f64, FORMAT_IS_FLOAT),
+    ]
+    let choices: Vec<Format> = mac_choices(all.view_of(), 2u32)
+    assert choices.len() == 4u64
+    assert choices[0u64] == Format { rate: 44100u32, bits: 16u16, channels: 2u16 }
+    assert choices[1u64] == Format { rate: 48000u32, bits: 16u16, channels: 2u16 }
+    assert choices[2u64] == Format { rate: 48000u32, bits: 24u16, channels: 2u16 }
+    assert choices[3u64] == Format { rate: 96000u32, bits: 24u16, channels: 2u16 }
+    assert mac_choices(all.view_of(), 6u32).is_empty()
+}
+
+test "prefers a format other programs can share" {
+    let all: Vec<RangedFormat> = [sample_format(24u32, 48000.0f64, 48000.0f64, 4u32 | FORMAT_IS_EXCLUSIVE), sample_format(24u32, 44100.0f64, 96000.0f64, 4u32)]
+    assert best_fit(all.view_of(), 48000u32, 24u16, 2u32) is .Some(f) && f.flags == 4u32 && f.rate == 48000.0f64
+    assert best_fit(all.view_of(), 192000u32, 24u16, 2u32) is .None
+    let only: Vec<RangedFormat> = [all[0u64]]
+    assert best_fit(only.view_of(), 48000u32, 24u16, 2u32) is .Some(_)
+}
+
+test "names the sound card's endpoints on a Mac" {
+    assert mac_name("Sound Blaster G8", "Sound Blaster G8", false) == "Speakers"
+    assert mac_name("Sound Blaster G8", "Sound Blaster G8", true) == "External Mic"
+    assert mac_name("Sound Blaster G8 Line In", "Sound Blaster G8", true) == "Line In"
+    let first: Endpoint = Endpoint { id: "a", name: "Speakers", recording: false, volume: 1.0f32, decibels: 0.0f32, muted: false, is_default: true }
+    assert unused_name([first.clone()], "Speakers") == "Speakers 2"
+    assert unused_name([first], "Line In") == "Line In"
+}
+
+test "its records are laid out as CoreAudio's are" {
+    assert std.mem.size_of<StreamFormat>() == STREAM_FORMAT_BYTES
+    assert std.mem.size_of<RangedFormat>() == RANGED_FORMAT_BYTES
+}

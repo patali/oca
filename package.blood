@@ -14,9 +14,9 @@ Package {
         product: "oca"
         description: "oca Sound Blaster control"
     }
-    // Windows-only for now: talks to the sound card's HID control interface through
-    // hid.dll, cfgmgr32.dll and kernel32.dll, and to the Windows volume controls through
-    // COM (ole32.dll). No C sources are compiled.
+    // The sound card's HID control interface is reached through hid.dll, cfgmgr32.dll and
+    // kernel32.dll on Windows and IOKit on a Mac; the system's volume controls through COM
+    // (ole32.dll) and CoreAudio. No C sources are compiled.
     ffi: Ffi {
         symbols: [
             "CM_Get_Device_Interface_List_SizeW",
@@ -42,7 +42,41 @@ Package {
             "SetProcessWorkingSetSize",
             "SetEnvironmentVariableW",
             "@indirect",
+            "IOServiceMatching",
+            "IORegistryEntryIDMatching",
+            "IOServiceGetMatchingServices",
+            "IOServiceGetMatchingService",
+            "IOIteratorNext",
+            "IOObjectRelease",
+            "IORegistryEntryGetRegistryEntryID",
+            "IORegistryEntryCreateCFProperty",
+            "IOHIDDeviceCreate",
+            "IOHIDDeviceOpen",
+            "IOHIDDeviceClose",
+            "IOHIDDeviceSetReport",
+            "IOHIDDeviceRegisterInputReportCallback",
+            "IOHIDDeviceRegisterRemovalCallback",
+            "IOHIDDeviceScheduleWithRunLoop",
+            "IOHIDDeviceUnscheduleFromRunLoop",
+            "CFRunLoopGetCurrent",
+            "CFRunLoopRunInMode",
+            "CFStringCreateWithBytes",
+            "CFStringGetCString",
+            "CFGetTypeID",
+            "CFNumberGetTypeID",
+            "CFNumberGetValue",
+            "CFDataCreateMutable",
+            "CFDataSetLength",
+            "CFDataGetMutableBytePtr",
+            "CFRelease",
+            "AudioObjectHasProperty",
+            "AudioObjectGetPropertyDataSize",
+            "AudioObjectGetPropertyData",
+            "AudioObjectSetPropertyData",
+            "malloc_zone_pressure_relief",
+            "usleep",
         ]
         windows: Link { libs: ["hid", "cfgmgr32", "ole32"] }
+        macos: Link { frameworks: ["IOKit", "CoreFoundation", "CoreAudio"] }
     }
 }

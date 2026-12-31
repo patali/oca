@@ -330,19 +330,20 @@ priv fn keep(root: str, preset: oca.store.Preset, replace: bool, mut sum: Summar
 }
 
 /// The folders that hold a Creative App's files for this device: the installed presets, and
-/// what the app saved for the signed-in Windows user.
+/// what the app saved for the signed-in user. None on a Mac, where no place is known: there the
+/// folder has to be named, for example one copied over from Windows.
 pub fn default_folders() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
     let out: Vec<str> = []
     let shared: Option<str> = std.sys.Env.var_non_empty("ProgramData")
     if shared is .Some(dir) {
-        out.push(oca.store.join(dir, "Creative\\CreativeApp\\Product\\SB1900"))
+        out.push(oca.store.join_all(dir, ["Creative", "CreativeApp", "Product", "SB1900"]))
     }
     let local: Option<str> = std.sys.Env.var_non_empty("LOCALAPPDATA")
     if local is .Some(dir) {
         let base: str = oca.store.join(dir, "Creative")
         let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(base) catch { std.sys.IoError { .. } => [] }
         for e in entries {
-            out.push(oca.store.join(oca.store.join(base, e.name), "Product\\SB1900"))
+            out.push(oca.store.join_all(base, [e.name.clone(), "Product", "SB1900"]))
         }
     }
     out
@@ -355,7 +356,7 @@ pub fn import_from(folders: [str], root: str, replace: bool) -> Summary needs { 
     // Equalizer presets first: sound modes refer to them.
     let eqs: Vec<Imported> = []
     for folder in folders {
-        for path in move json_files(oca.store.join(folder, "Presets\\EQ")) {
+        for path in move json_files(oca.store.join_all(folder, ["Presets", "EQ"])) {
             let text: Option<str> = text_of(path)
             let converted: Option<Imported> = if text is .Some(t) { eq_of(t) } else { .None }
             if converted is .Some(e) {
@@ -480,9 +481,10 @@ test "refuses files that are not presets" {
 test "an import fills the store and keeps what is already there" {
     provide { std.sys.MemFs } {
         let outcome: Result<bool, std.sys.IoError> = try {
-            std.sys.Fs.make_dir_all("creative\\Presets\\EQ")?
-            std.sys.write_text("creative\\Presets\\EQ\\warm.json", SAMPLE_EQ)?
-            std.sys.write_text("creative\\Presets\\EQ\\broken.json", "{")?
+            let folder: str = oca.store.join_all("creative", ["Presets", "EQ"])
+            std.sys.Fs.make_dir_all(folder)?
+            std.sys.write_text(oca.store.join(folder, "warm.json"), SAMPLE_EQ)?
+            std.sys.write_text(oca.store.join(folder, "broken.json"), "{")?
             let first: Summary = import_from(["creative"], "store", false)?
             let again: Summary = import_from(["creative"], "store", false)?
             let forced: Summary = import_from(["creative"], "store", true)?

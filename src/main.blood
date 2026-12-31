@@ -5,15 +5,16 @@ priv const NAME_COLUMN: u64 = 30u64
 
 priv const USAGE: str = "usage: oca <command>
 
-  ui [tab] [--software]      open the window (oca-ui.exe does the same without a console);
+  ui [tab] [--software]      open the window (oca-ui does the same without a console);
                              --software draws it with the processor instead of the graphics
                              card: less memory, more processor time while you use it
+                             (Windows only)
   get [name | group]         show one setting, one group, or everything
   set <name> <value> ...     change one or more settings
   output [speakers | headphones | toggle]
-  volume                     the Windows volume and mute of each playback and recording endpoint
+  volume                     the system's volume and mute of each playback and recording endpoint
   format [endpoint [bits/rate]]
-                             the bit depth and sample rate Windows runs each endpoint at, and
+                             the bit depth and sample rate the system runs each endpoint at, and
                              the ones it offers (* marks the one in use); or change one, as in
                              'oca format speakers 24/96'
   list                       every setting with the values it accepts
@@ -26,7 +27,8 @@ priv const USAGE: str = "usage: oca <command>
       rename <old> to <new>
       delete <name>
   import [--replace] [folder]
-                             bring in the presets of an installed Creative App
+                             bring in the presets of an installed Creative App, or of a
+                             folder copied from one
   pending [clear]            settings waiting for the output that is not active
 
   info                       model, firmware and what the device supports
@@ -106,7 +108,7 @@ priv fn print_rows(rows: [oca.settings.Row], only: str, with_accepts: bool) need
     }
 }
 
-/// Every setting: the device's, with the Windows volume controls after the output.
+/// Every setting: the device's, with the system's volume controls after the output.
 priv fn all_rows(mut link: oca.device.Link) -> Vec<oca.settings.Row> needs { oca.hid.HidSys, std.Unsafe, oca.audio.AudioSys } fails { oca.hid.HidError, oca.device.NoReply, oca.device.Refused } {
     let out: Vec<oca.settings.Row> = []
     let device: Vec<oca.settings.Row> = oca.settings.rows(oca.settings.read_state(mut link)?)
@@ -135,7 +137,7 @@ priv fn get(args: Vec<str>) needs { oca.hid.HidSys, std.Unsafe, oca.audio.AudioS
     if args.len() < 2u64 || (is_group(args[1u64]) && args[1u64] != "output") {
         let only: str = if args.len() < 2u64 { "" } else { args[1u64].clone() }
         if only == "volume" || only == "format" {
-            // The Windows settings need no connection to the device's control interface.
+            // The system's settings need no connection to the device's control interface.
             let endpoints: Vec<oca.audio.Endpoint> = oca.audio.endpoints(oca.volume.OWNER)?
             let rows: Vec<oca.settings.Row> = if only == "volume" { oca.volume.rows(endpoints.view_of()) } else { oca.volume.format_rows(endpoints.view_of()) }
             print_rows(rows.view_of(), only, false)?
@@ -205,7 +207,7 @@ priv fn format(args: Vec<str>) needs { std.Unsafe, oca.audio.AudioSys, std.sys.S
 }
 
 priv fn set(mut args: Vec<str>) needs { oca.hid.HidSys, std.Unsafe, oca.audio.AudioSys, std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { oca.hid.HidError, oca.audio.AudioError, oca.device.NoDevice, oca.device.NoReply, oca.device.Refused, oca.settings.Unknown, oca.proto.BadValue, std.sys.IoError } {
-    // The Windows volumes are set first: they need no connection to the device.
+    // The system's volumes are set first: they need no connection to the device.
     let device_settings: bool = false
     for i in 0..(args.len() - 1u64) / 2u64 {
         let name: str = args[1u64 + i * 2u64].clone()
@@ -432,6 +434,10 @@ priv fn import(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys
     let folders: Vec<str> = if words.is_empty() { oca.creative.default_folders() } else { [name_of(words.view_of())] }
     let sum: oca.creative.Summary = oca.creative.import_from(folders.view_of(), root, has_flag(args.view_of(), "--replace"))?
     if sum.saved + sum.kept == 0u64 {
+        if folders.is_empty() {
+            say("give the folder to import from, such as a Creative App's folder copied from Windows\n")?
+            return 1u8
+        }
         say("found no Creative App presets in:\n")?
         for f in folders {
             say("  $f\n")?
@@ -502,7 +508,7 @@ priv fn reset() needs { oca.hid.HidSys, std.sys.Stdio } fails { oca.hid.HidError
 }
 
 priv fn devices() needs { oca.hid.HidSys, std.sys.Stdio } fails { oca.hid.HidError, oca.device.NoDevice, std.sys.IoError } {
-    let found: Vec<oca.hid.Interface> = oca.hid.find(oca.device.G8_ID)?
+    let found: Vec<oca.hid.Interface> = oca.hid.find(oca.device.G8_VENDOR, oca.device.G8_PRODUCT)?
     if found.is_empty() {
         fail oca.device.NoDevice {}
     }
@@ -553,7 +559,7 @@ priv fn listen(seconds: u64) needs { oca.hid.HidSys, std.sys.Stdio } fails { oca
                     }
                 },
                 .Err(e) => {
-                    if e.code != oca.device.ERROR_DEVICE_NOT_CONNECTED {
+                    if e.code != oca.hid.NOT_CONNECTED {
                         oca.hid.close(dev)
                         fail e
                     }
@@ -640,7 +646,7 @@ pub fn window_name(path: str) -> bool {
 
 priv fn run() -> u8 needs { ui.WindowHost, oca.hid.HidSys, std.Unsafe, oca.audio.AudioSys, std.sys.Stdio, std.sys.Env, std.sys.Fs, oca.mem.MemSys } fails { oca.audio.AudioError, oca.hid.HidError, oca.device.NoDevice, oca.device.NoReply, oca.device.Refused, oca.settings.Unknown, oca.proto.BadValue, oca.store.Missing, oca.store.BadFile, std.sys.IoError } {
     let args: Vec<str> = std.os.args()
-    // oca-ui.exe is this same program marked as a Windows application: it has no console to
+    // oca-ui is this same program under the name that desktops start: it has no console to
     // print to, so it opens the window whatever it is given.
     if started_as_window() {
         let ask: WindowAsk = window_ask(args.view_of())
@@ -756,7 +762,7 @@ pub fn main() -> u8 {
                 1u8
             },
             oca.audio.AudioError { op, code } => {
-                std.sys.Stdio.eprintln("oca: Windows audio call $op failed with code $code")
+                std.sys.Stdio.eprintln("oca: ${oca.host.system()} audio call $op failed with code $code")
                 1u8
             },
             oca.hid.HidError { op, code } => {
@@ -796,6 +802,8 @@ test "command words are split from flags and joined into names" {
 test "knows the windowed copy by its name" {
     assert window_name("D:\\Apps\\OCA-UI.exe")
     assert window_name("oca-ui")
+    assert window_name("/Applications/oca.app/Contents/MacOS/oca-ui")
+    assert !window_name("/Applications/oca.app/Contents/MacOS/oca")
     assert !window_name("C:\\tools\\oca.exe")
 }
 

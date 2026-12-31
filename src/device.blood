@@ -3,11 +3,10 @@
 namespace oca.device
 
 /// Sound Blaster G8: USB vendor 041E, product 329B.
-pub const G8_ID: str = "vid_041e&pid_329b"
+pub const G8_VENDOR: u16 = 0x041eu16
+pub const G8_PRODUCT: u16 = 0x329bu16
 /// The control channel is a vendor-defined HID collection on this usage page.
 pub const VENDOR_USAGE_PAGE: u16 = 0xFF01u16
-/// Win32 `ERROR_DEVICE_NOT_CONNECTED`: the device dropped off the bus.
-pub const ERROR_DEVICE_NOT_CONNECTED: u32 = 1167u32
 /// How long the device gets to answer one request.
 priv const REPLY_WINDOW_NS: u64 = 600_000_000u64
 
@@ -34,7 +33,7 @@ pub struct Link {
 }
 
 pub fn open_control(access: u32) -> oca.hid.Device needs { oca.hid.HidSys } fails { oca.hid.HidError, NoDevice } {
-    let found: Vec<oca.hid.Interface> = oca.hid.find(G8_ID)?
+    let found: Vec<oca.hid.Interface> = oca.hid.find(G8_VENDOR, G8_PRODUCT)?
     for d in found {
         if d.usage_page == VENDOR_USAGE_PAGE {
             return oca.hid.open(d, access)?

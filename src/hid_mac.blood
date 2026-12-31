@@ -1,0 +1,255 @@
+/// The Mac side of `oca.hid`: the same finding, opening, reading and writing, over IOKit.
+///
+/// A Mac does not let a program wait for a report. It calls the program back instead, from
+/// inside a run loop, so reading here means running this thread's run loop for a moment, in a
+/// mode only this module uses. The callback puts each report in an inbox, and `mac_read` takes
+/// them out one at a time.
+namespace oca.hid
+
+/// `kCFStringEncodingUTF8`.
+priv const CF_UTF8: u32 = 0x0800_0100u32
+/// `kCFNumberSInt64Type`.
+priv const CF_NUMBER_I64: i64 = 4i64
+/// `kIOHIDReportTypeOutput`.
+priv const REPORT_OUTPUT: u32 = 1u32
+/// `kCFRunLoopRunFinished`: the mode has nothing left to wait for.
+priv const LOOP_FINISHED: i32 = 1i32
+/// `kIOReturnTimeout`.
+priv const MAC_TIMEOUT: u32 = 0xE000_02D6u32
+/// `kIOReturnNoDevice`, `kIOReturnNotAttached` and `kIOReturnOffline`, and what the kernel's
+/// messaging says when the other end has gone.
+priv fn mac_gone(code: u32) -> bool {
+    code == 0xE000_02C0u32 || code == 0xE000_02D9u32 || code == 0xE000_02D7u32 || code == 0x1000_0003u32
+}
+
+/// Paths of HID interfaces on a Mac: this, then the number the system knows the interface by.
+priv const MAC_PATH: str = "DevSrvsID:"
+
+/// What the callbacks leave for `mac_read`.
+priv struct Inbox {
+    reports: Vec<Vec<u8>>,
+    /// The device was unplugged. Nothing more will come.
+    gone: bool,
+}
+
+/// A report as the rest of the program expects it, with its report ID as first byte. A Mac
+/// leaves the ID out when the device does not use IDs.
+priv fn with_id(id: u32, report: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if id == 0u32 {
+        out.push(0u8)
+    }
+    for b in report {
+        out.push(b)
+    }
+    out
+}
+
+/// Called by the system for each report the device sends.
+priv fn on_report(inbox: u64, result: i32, _sender: u64, _kind: u32, id: u32, report: [u8]) {
+    if result == 0i32 {
+        let _ = std.hot.try_with_box_mut<Inbox, ()>(inbox) { mut q => q.reports.push(with_id(id, report)) }
+    }
+}
+
+/// Called by the system when the device is unplugged.
+priv fn on_removal(inbox: u64, _result: i32, _sender: u64) {
+    let _ = std.hot.try_with_box_mut<Inbox, ()>(inbox) { mut q => q.gone = true }
+}
+
+/// `text` as C wants it, ended by a zero byte.
+priv fn c_text(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_str(text)
+    out.push(0u8)
+    out
+}
+
+/// `text` as a CFString. Release it with `cf_release`.
+priv fn cf_text(text: str) -> u64 needs { HidSys } {
+    let bytes: Vec<u8> = []
+    bytes.push_str(text)
+    HidSys.cf_string(0u64, bytes.view_of(), bytes.len().to_i64(), CF_UTF8, 0u8)
+}
+
+/// A number the system keeps about a device, or 0 when it keeps none under that name.
+priv fn mac_number(entry: u32, name: str) -> u64 needs { HidSys } {
+    let key: u64 = cf_text(name)
+    let held: u64 = HidSys.io_property(entry, key, 0u64, 0u32)
+    HidSys.cf_release(key)
+    if held == 0u64 {
+        return 0u64
+    }
+    let value: i64 = 0i64
+    let ok: bool = HidSys.cf_type(held) == HidSys.cf_number_type() && HidSys.cf_number(held, CF_NUMBER_I64, mut value) != 0u8
+    HidSys.cf_release(held)
+    if ok && value > 0i64 { value.to_u64() } else { 0u64 }
+}
+
+/// A report length as Windows counts it: with a byte for the report ID, which a Mac leaves out
+/// of its count for devices that do not use IDs.
+priv fn mac_length(entry: u32, name: str) -> u16 needs { HidSys } {
+    let n: u64 = mac_number(entry, name)
+    if n == 0u64 || n >= 4096u64 { 0u16 } else { (n + 1u64).to_u16() }
+}
+
+priv fn mac_find(vendor: u16, product: u16) -> Vec<Interface> needs { HidSys } fails { HidError } {
+    let class: Vec<u8> = c_text("IOHIDDevice")
+    let entries: u32 = 0u32
+    let result: i32 = HidSys.io_services(0u32, HidSys.io_matching(class.view_of()), mut entries)
+    if result != 0i32 {
+        fail HidError { op: "IOServiceGetMatchingServices", code: result.to_u32() }
+    }
+    let found: Vec<Interface> = []
+    loop {
+        let entry: u32 = HidSys.io_next(entries)
+        if entry == 0u32 {
+            break
+        }
+        let id: u64 = 0u64
+        if mac_number(entry, "VendorID") == vendor.to_u64() && mac_number(entry, "ProductID") == product.to_u64() && HidSys.io_entry_id(entry, mut id) == 0i32 {
+            found.push(Interface {
+                path: "$MAC_PATH$id",
+                usage_page: (mac_number(entry, "PrimaryUsagePage") & 0xffffu64).to_u16(),
+                usage: (mac_number(entry, "PrimaryUsage") & 0xffffu64).to_u16(),
+                in_len: mac_length(entry, "MaxInputReportSize"),
+                out_len: mac_length(entry, "MaxOutputReportSize"),
+                feature_len: mac_length(entry, "MaxFeatureReportSize"),
+            })
+        }
+        let _ = HidSys.io_release(entry)
+    }
+    let _ = HidSys.io_release(entries)
+    found
+}
+
+/// The number in an interface's path, or 0 when it is not a path from this module.
+priv fn mac_id(path: str) -> u64 {
+    if !path.starts_with(MAC_PATH) {
+        return 0u64
+    }
+    std.num.parse_u64(path[MAC_PATH.len()..path.len()]) ?? 0u64
+}
+
+priv fn mac_open(info: Interface) -> Device needs { HidSys } fails { HidError } {
+    let service: u32 = HidSys.io_service(0u32, HidSys.io_matching_id(mac_id(info.path)))
+    if service == 0u32 {
+        fail HidError { op: "IOServiceGetMatchingService", code: NOT_CONNECTED }
+    }
+    let handle: u64 = HidSys.hid_create(0u64, service)
+    let _ = HidSys.io_release(service)
+    if handle == 0u64 {
+        fail HidError { op: "IOHIDDeviceCreate", code: NOT_CONNECTED }
+    }
+    let result: u32 = HidSys.hid_open(handle, 0u32).to_u32()
+    if result != 0u32 {
+        HidSys.cf_release(handle)
+        fail HidError { op: "IOHIDDeviceOpen", code: if mac_gone(result) { NOT_CONNECTED } else { result } }
+    }
+    let in_len: u64 = info.in_len.to_u64()
+    // The system writes each report here before it calls back, so it has to stay in one place
+    // for as long as the device is open.
+    let buffer: u64 = HidSys.cf_data(0u64, 0i64)
+    HidSys.cf_data_resize(buffer, in_len.to_i64())
+    let mode: u64 = cf_text("oca.hid")
+    let inbox: u64 = std.hot.box_new<Inbox>(Inbox { reports: [], gone: false })
+    HidSys.hid_on_report(handle, HidSys.cf_data_bytes(buffer), in_len.to_i64(), on_report, inbox)
+    HidSys.hid_on_removal(handle, on_removal, inbox)
+    HidSys.hid_schedule(handle, HidSys.loop_current(), mode)
+    Device { handle, event: inbox, in_len, out_len: info.out_len.to_u64(), buffer, mode }
+}
+
+priv fn mac_close(dev: Device) needs { HidSys } {
+    if dev.handle == 0u64 {
+        return
+    }
+    HidSys.hid_unschedule(dev.handle, HidSys.loop_current(), dev.mode)
+    let _ = HidSys.hid_close(dev.handle, 0u32)
+    HidSys.cf_release(dev.handle)
+    HidSys.cf_release(dev.mode)
+    HidSys.cf_release(dev.buffer)
+    let _ = std.hot.try_box_drop<Inbox>(dev.event)
+}
+
+/// The oldest report in the inbox, or nothing when it is empty. Fails once the device is gone.
+priv fn mac_take(dev: Device) -> Vec<u8> fails { HidError } {
+    let next: Option<Option<Vec<u8>>> = std.hot.try_with_box_mut<Inbox, Option<Vec<u8>>>(dev.event) { mut q =>
+        if !q.reports.is_empty() {
+            .Some(q.reports.remove(0u64) ?? [])
+        } else if q.gone {
+            .None
+        } else {
+            .Some([])
+        }
+    }
+    match move next {
+        .Some(.Some(report)) => report,
+        _ => fail HidError { op: "IOHIDDevice", code: NOT_CONNECTED },
+    }
+}
+
+priv fn mac_read(dev: Device, mut buf: Vec<u8>, timeout_ms: u32) -> u64 needs { HidSys } fails { HidError } {
+    let deadline: u64 = std.perf.now_ns() + timeout_ms.to_u64() * 1_000_000u64
+    loop {
+        let report: Vec<u8> = mac_take(dev)?
+        if !report.is_empty() {
+            let n: u64 = if report.len() < dev.in_len { report.len() } else { dev.in_len }
+            for i in 0..n {
+                buf[i] = report[i]
+            }
+            return n
+        }
+        let now: u64 = std.perf.now_ns()
+        if now >= deadline {
+            return 0u64
+        }
+        let seconds: f64 = (deadline - now).to_f64() / 1_000_000_000.0f64
+        if HidSys.loop_run(dev.mode, seconds, 1u8) == LOOP_FINISHED {
+            // Nothing is scheduled any more, so the run loop returned at once. Do not spin.
+            let _ = HidSys.usleep(1000u32)
+        }
+    }
+}
+
+/// Unlike on Windows there is no time limit to give: the system's own applies.
+priv fn mac_write(dev: Device, report: [u8]) -> u64 needs { HidSys } fails { HidError } {
+    let id: u8 = report[0u64]
+    let body: [u8] = if id == 0u8 { report[1u64..report.len()] } else { report }
+    let result: u32 = HidSys.hid_set_report(dev.handle, REPORT_OUTPUT, id.to_i64(), body, body.len().to_i64()).to_u32()
+    if result == MAC_TIMEOUT {
+        return 0u64
+    }
+    if result != 0u32 {
+        fail HidError { op: "IOHIDDeviceSetReport", code: if mac_gone(result) { NOT_CONNECTED } else { result } }
+    }
+    report.len()
+}
+
+test "puts back the report ID a Mac leaves out" {
+    assert with_id(0u32, [0x5au8, 0x12u8]) == [0u8, 0x5au8, 0x12u8]
+    assert with_id(3u32, [3u8, 0x12u8]) == [3u8, 0x12u8]
+}
+
+test "reads the number in a Mac interface path" {
+    assert mac_id("DevSrvsID:4294970123") == 4294970123u64
+    assert mac_id("DevSrvsID:") == 0u64
+    assert mac_id("\\\\?\\hid#vid_041e") == 0u64
+}
+
+test "reports wait in the inbox in the order they came" {
+    let inbox: u64 = std.hot.box_new<Inbox>(Inbox { reports: [], gone: false })
+    let dev: Device = Device { handle: 1u64, event: inbox, in_len: 65u64, out_len: 65u64 }
+    on_report(inbox, 0i32, 0u64, 0u32, 0u32, [1u8])
+    on_report(inbox, -1i32, 0u64, 0u32, 0u32, [9u8])
+    on_report(inbox, 0i32, 0u64, 0u32, 0u32, [2u8])
+    on_removal(inbox, 0i32, 0u64)
+    let outcome: Result<bool, HidError> = try {
+        let first: Vec<u8> = mac_take(dev)?
+        let second: Vec<u8> = mac_take(dev)?
+        first == [0u8, 1u8] && second == [0u8, 2u8]
+    }
+    assert outcome is .Ok(true)
+    let after: Result<Vec<u8>, HidError> = try mac_take(dev)
+    assert after is .Err(e) && e.code == NOT_CONNECTED
+    let _ = std.hot.try_box_drop<Inbox>(inbox)
+}

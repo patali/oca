@@ -127,13 +127,13 @@ pub fn rows(state: State) -> Vec<Row> {
 }
 
 /// The device's level controls come in two sorts: those that let an input be heard directly in
-/// the output, and those that hold the hardware's own copy of a Windows volume.
+/// the output, and those that hold the hardware's own copy of a volume the system has too.
 priv fn control_group(c: oca.device.MixerControl) -> str {
     if c.name.contains("-monitor") { "monitor" } else { "hardware" }
 }
 
-/// The name a level control goes by. The hardware's copies of the Windows volumes say so, to
-/// keep them apart from the Windows volumes themselves.
+/// The name a level control goes by. The hardware's copies of the system's volumes say so, to
+/// keep them apart from the system's volumes themselves.
 priv fn control_name(c: oca.device.MixerControl) -> str {
     if c.name.contains("-monitor") { c.name.clone() } else { "hardware-${c.name}" }
 }

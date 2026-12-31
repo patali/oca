@@ -1,12 +1,15 @@
 # oca
 
 An open replacement for Creative's "Creative App", for the **Sound Blaster G8**
-(USB `041E:329B`). Written in [Blood](https://github.com/anomalyco/blood). Windows only.
+(USB `041E:329B`), for Windows and the Mac. Written in
+[Blood](https://github.com/anomalyco/blood).
 
 It is two programs built from one source:
 
-- `oca-ui.exe` is the window.
-- `oca.exe` is the same thing for the command line and for scripts.
+- `oca-ui` is the window. On a Mac it is what `oca.app` starts.
+- `oca` is the same thing for the command line and for scripts.
+
+**The Mac version is new and has not yet been used with a real G8**; see Known limits.
 
 Neither installs a service or keeps anything running. The sound card runs the effects
 itself and holds its settings while it has power, so once it is set up nothing needs to
@@ -32,7 +35,7 @@ Everything the Creative App offers for the G8:
 | Acoustic Engine         | Surround, Crystalizer, Bass and crossover, Smart Volume and its mode, Dialog Plus |
 | Equalizer               | 10 bands and pre-amp, per output; `oca eq`                          |
 | CrystalVoice            | Noise reduction, echo cancellation, smart volume, voice effects, 8-band microphone equalizer |
-| Mixer                   | Windows volume and mute of every endpoint, monitoring levels        |
+| Mixer                   | System volume and mute of every endpoint, monitoring levels         |
 | Decoder                 | Dolby dynamic range: full, normal, night                            |
 | Direct Mode, Scout Mode | Switches on the Sound page                                          |
 | Playback and recording  | Output switch (speakers / headphones), bit depth and sample rate    |
@@ -46,7 +49,7 @@ And some things it does not:
   output's effects be changed. oca remembers what is meant for the other one and hands it
   over when you switch, or at once with `--both`.
 - **Search** in the preset lists, and an importer that copies the Creative App's own
-  presets in (`oca import`, or the button on the Profiles page).
+  presets in (`oca import`, or on Windows the button on the Profiles page).
 - It notices changes made elsewhere (the knob, another program) within about a second.
 - `oca listen` and `oca raw`, for looking at what the device says.
 
@@ -54,6 +57,8 @@ Deliberately left out: **firmware updates**. A failed one can ruin the device, s
 sends that command. Use Creative's updater for it.
 
 ## Installing
+
+### Windows
 
 Run `oca-setup-<version>.exe`. It installs for the current Windows user only, so it does not
 ask for administrator rights:
@@ -73,11 +78,28 @@ setup program holds the same files, to unpack anywhere and run without installin
 
 The setup program is not signed. Windows will warn about it if it was downloaded.
 
+### Mac
+
+For Apple Silicon Macs with macOS 15 or newer. Unpack `oca-<version>-macos.zip` and move
+`oca.app` to Applications. To remove it, delete it; presets stay in
+`~/Library/Application Support/oca`.
+
+The app is signed without an Apple developer certificate, so macOS will not open a downloaded
+copy at first. Try to open it once, then choose Open Anyway under System Settings > Privacy &
+Security.
+
+The command line is inside the app. To have it as `oca` in the terminal:
+
+```
+sudo mkdir -p /usr/local/bin
+sudo ln -s /Applications/oca.app/Contents/MacOS/oca /usr/local/bin/oca
+```
+
 ## Using it
 
-Start `oca-ui.exe`. `oca-ui.exe equalizer` opens on that page (`sound`, `equalizer`,
-`microphone`, `mixer`, `device`, `profiles`). Add `--software` to trade processor time for
-memory; see Memory and CPU below.
+Start oca from the Start menu, or `oca.app` on a Mac. `oca ui equalizer` opens the window on
+that page (`sound`, `equalizer`, `microphone`, `mixer`, `device`, `profiles`). On Windows, add
+`--software` to trade processor time for memory; see Memory and CPU below.
 
 From a terminal:
 
@@ -89,16 +111,24 @@ oca output toggle               speakers <-> headphones
 oca eq "Bass Boost" --both      apply an equalizer preset to both outputs
 oca profile save gaming --both  keep everything as 'gaming'
 oca profile gaming --both       and bring it back
-oca format speakers 24/96       Windows bit depth and sample rate
+oca format speakers 24/96       the system's bit depth and sample rate
 oca list                        every setting and the values it takes
 oca                             all commands
 ```
 
-Presets are plain JSON files in `%APPDATA%\oca\<kind>\`, one per preset; `oca <kind> show
-<name>` prints one. Settings waiting for the other output are in `%APPDATA%\oca\pending.json`
-(`oca pending` shows them, `oca pending clear` drops them).
+Presets are plain JSON files in `%APPDATA%\oca\<kind>\`, on a Mac in
+`~/Library/Application Support/oca/<kind>/`, one per preset; `oca <kind> show <name>` prints
+one. The files are the same on both, so the folder can be copied across. Settings waiting for
+the other output are in `pending.json` next to them (`oca pending` shows them, `oca pending
+clear` drops them).
+
+There is no known place where the Creative App keeps presets on a Mac. `oca import <folder>`
+takes them from a copy of its folder on Windows,
+`%ProgramData%\Creative\CreativeApp\Product\SB1900`.
 
 ## Building
+
+### Windows
 
 You need:
 
@@ -121,9 +151,22 @@ Close the window first: Windows will not overwrite a running `oca-ui.exe`.
 part of Windows, so there is nothing to download. The icon comes from `assets\oca.ico`;
 `tools\make-icon.ps1` draws it.
 
+### Mac
+
+The Mac version has to be built on a Mac, because the window needs Apple's headers. You need
+an Apple Silicon Mac with macOS 15 or newer, Blood on the `PATH`, and the Xcode Command Line
+Tools 16.3 or newer (`xcode-select --install`). Then:
+
+```
+./build-mac.sh
+```
+
+It checks, tests and builds, and makes `dist/oca.app` and `dist/oca-<version>-macos.zip`.
+`--skip-tests` leaves the tests out, and `--install` also puts the app into `~/Applications`.
+
 ## Memory and CPU
 
-Measured with `.\bench.ps1 -Seconds 30` on 31 December 2026. Numbers are megabytes.
+Measured on Windows with `.\bench.ps1 -Seconds 30` on 31 December 2026. Numbers are megabytes.
 "Private working set" is the RAM that belongs to the program alone; it is what Task Manager
 shows as "Memory", and the fairest single figure. "Private bytes" is memory promised to the
 program whether or not it occupies RAM.
@@ -165,23 +208,29 @@ This lowers the RAM the window occupies, not what is promised to it: private byt
 by having the processor draw the window so that the graphics driver is never loaded. The
 price is processor time while you use the window: 6.0 s against 0.8 s over the same nine
 seconds of clicking through pages. Left alone it costs nothing extra. It is off by default.
+
+A Mac moves idle memory out by itself, so there oca only hands back what it has freed, and
+`--software` does nothing.
+
 ## How it works
 
 The G8 has a vendor HID interface (usage page `0xFF01`) next to its audio interfaces. The
 Creative App talks to it in 65-byte reports, `00 5A <command> <length> <payload>`; oca speaks
 the same protocol, worked out by reading the reports. All effects run inside the sound card.
-The Windows side (volumes, mute, formats) goes through the ordinary Windows audio interfaces.
+The system's side (volumes, mute, formats) goes through the ordinary Windows audio interfaces,
+or CoreAudio on a Mac.
 
 | File                | What is in it                                               |
 | ------------------- | ----------------------------------------------------------- |
 | `src/proto.blood`   | The reports: building requests, reading answers             |
-| `src/hid.blood`     | Finding and opening the HID interface                       |
+| `src/hid.blood`, `src/hid_mac.blood` | Finding and opening the HID interface; the Mac side over IOKit |
 | `src/device.blood`  | One question, one answer; reconnecting                      |
 | `src/settings.blood`| Every setting by name; reading and writing the lot          |
 | `src/store.blood`, `src/presets.blood` | Presets on disk, and the ones waiting for the other output |
 | `src/creative.blood`| Reading the Creative App's preset files                     |
-| `src/audio.blood`, `src/volume.blood` | Windows endpoints: volume, mute, format   |
-| `src/mem.blood`     | Handing unused memory back to Windows; drawing in software  |
+| `src/audio.blood`, `src/audio_mac.blood`, `src/volume.blood` | The system's endpoints: volume, mute, format; the Mac side over CoreAudio |
+| `src/mem.blood`     | Handing unused memory back; drawing in software             |
+| `src/host.blood`    | The words that differ between Windows and the Mac           |
 | `src/main.blood`    | The command line                                            |
 | `src/gui*.blood`    | The window: state and logic, controls, pages                |
 
@@ -189,18 +238,23 @@ The Windows side (volumes, mute, formats) goes through the ordinary Windows audi
 
 - Only the Sound Blaster G8 is known to work. Other Sound Blasters use related protocols
   but have not been tried.
+- **The Mac version has not met a real G8 yet.** It was built and tested on a Mac without one:
+  the volume and format code against the Mac's own speakers, finding, opening and closing a
+  HID interface against one of the Mac's own, and the window with answers recorded from a G8
+  on Windows. Not tried: exchanging reports with the card, unplugging it, changing its bit
+  depth and sample rate, and what macOS calls its inputs and outputs.
 - **After an unplug or a reboot**: not tested. The settings held with all Creative software
   stopped and across USB reconnects, but the Creative App was seen sending the equalizer
   again when it starts, so the card may forget some of it when it loses power. If yours
-  does, run `oca profile <name> --both` at login (a shortcut in the Startup folder is enough;
-  it takes under a second and then exits).
+  does, run `oca profile <name> --both` at login (on Windows a shortcut in the Startup folder
+  is enough; it takes under a second and then exits).
 - **Switching output on the device itself** while the window is closed does not hand over
   presets waiting for that output; the next oca command or opening the window does.
 - **Factory reset** is implemented from the protocol but has never been sent to a device.
 - **USB Audio 2.0** has never been switched. It restarts the USB connection, as Direct Mode
   does (that one is tested).
-- Changing the **bit depth and sample rate** uses the interface the Windows sound settings
-  use themselves. It is not a documented one and could change with a Windows update.
+- On Windows, changing the **bit depth and sample rate** uses the interface the Windows sound
+  settings use themselves. It is not a documented one and could change with a Windows update.
 - A few scales are guesses: the equalizer is taken to span -12 to +12 dB, and noise
   reduction's level is shown as the raw number the device reports.
 - The UI library is young on Windows. The lists of formats open in place rather than

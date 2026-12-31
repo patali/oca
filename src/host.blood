@@ -1,0 +1,17 @@
+/// The words that differ between the systems oca runs on.
+namespace oca.host
+
+/// What people call the system this is.
+pub fn system() -> str {
+    if std.os.macos() { "macOS" } else { "Windows" }
+}
+
+/// What the command-line program is called.
+pub fn program() -> str {
+    if std.os.windows() { "oca.exe" } else { "oca" }
+}
+
+test "names the system it was built for" {
+    assert system() == (if std.os.macos() { "macOS" } else { "Windows" })
+    assert program().starts_with("oca")
+}

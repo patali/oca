@@ -1,5 +1,6 @@
 /// Named sets of settings kept as JSON files, one folder per kind:
-/// `<root>/<kind>/<name>.json`. The root is `%APPDATA%\oca` unless `OCA_HOME` says otherwise.
+/// `<root>/<kind>/<name>.json`. The root is `%APPDATA%\oca`, or on a Mac
+/// `~/Library/Application Support/oca`, unless `OCA_HOME` says otherwise.
 namespace oca.store
 
 /// No preset of this kind has this name.
@@ -78,18 +79,26 @@ priv fn slug_of(bytes: [u8]) -> str {
     out.to_str() ?? ""
 }
 
-/// Where presets are kept.
-/// A folder as it is shown to people: with `%APPDATA%` standing for `appdata` when the folder
-/// lies inside it. That is how Windows users know the place, and it keeps the user's name
-/// out of the window.
-pub fn shown_root(root: str, appdata: str) -> str {
-    let n: u64 = appdata.len()
-    if n > 0u64 && root.len() > n && std.text.lower(root).starts_with(std.text.lower(appdata)) {
-        return "%APPDATA%${root[n..root.len()]}"
+/// A folder as it is shown to people: with `short` standing for the user's own folder `long`
+/// when it lies inside that, as in `%APPDATA%\oca` or `~/Library/...`. That is how people know
+/// the place, and it keeps the user's name out of the window.
+pub fn shorten(root: str, long: str, short: str) -> str {
+    let n: u64 = long.len()
+    if n > 0u64 && root.len() > n && std.text.lower(root).starts_with(std.text.lower(long)) {
+        return "$short${root[n..root.len()]}"
     }
     root.clone()
 }
 
+/// `root` as the window shows it.
+pub fn shown_root(root: str) -> str needs { std.sys.Env } {
+    if std.os.windows() {
+        return shorten(root, std.sys.Env.var_non_empty("APPDATA") ?? "", "%APPDATA%")
+    }
+    shorten(root, std.sys.Env.var_non_empty("HOME") ?? "", "~")
+}
+
+/// Where presets are kept.
 pub fn root() -> str needs { std.sys.Env } {
     let home: Option<str> = std.sys.Env.var_non_empty("OCA_HOME")
     if home is .Some(dir) {
@@ -98,6 +107,10 @@ pub fn root() -> str needs { std.sys.Env } {
     let appdata: Option<str> = std.sys.Env.var_non_empty("APPDATA")
     if appdata is .Some(dir) {
         return join(dir, "oca")
+    }
+    let user: Option<str> = std.sys.Env.var_non_empty("HOME")
+    if user is .Some(dir) {
+        return if std.os.macos() { join_all(dir, ["Library", "Application Support", "oca"]) } else { join_all(dir, [".config", "oca"]) }
     }
     "oca-data"
 }
@@ -109,6 +122,15 @@ pub fn join(base: str, child: str) -> str {
     } else {
         std.path.join(base, child)
     }
+}
+
+/// `base` and then each of `parts`, one inside the other.
+pub fn join_all(base: str, parts: [str]) -> str {
+    let out: str = base.clone()
+    for p in parts {
+        out = join(out, p)
+    }
+    out
 }
 
 pub fn dir_of(root: str, kind: str) -> str {
@@ -349,8 +371,9 @@ test "presets are saved, listed, renamed and deleted" {
 }
 
 test "shows the preset folder without the user's name" {
-    assert shown_root("C:\\Users\\someone\\AppData\\Roaming\\oca", "C:\\Users\\someone\\AppData\\Roaming") == "%APPDATA%\\oca"
-    assert shown_root("c:\\users\\someone\\appdata\\roaming\\oca", "C:\\Users\\someone\\AppData\\Roaming") == "%APPDATA%\\oca"
-    assert shown_root("D:\\presets", "C:\\Users\\someone\\AppData\\Roaming") == "D:\\presets"
-    assert shown_root("D:\\presets", "") == "D:\\presets"
+    assert shorten("C:\\Users\\someone\\AppData\\Roaming\\oca", "C:\\Users\\someone\\AppData\\Roaming", "%APPDATA%") == "%APPDATA%\\oca"
+    assert shorten("c:\\users\\someone\\appdata\\roaming\\oca", "C:\\Users\\someone\\AppData\\Roaming", "%APPDATA%") == "%APPDATA%\\oca"
+    assert shorten("/Users/someone/Library/Application Support/oca", "/Users/someone", "~") == "~/Library/Application Support/oca"
+    assert shorten("D:\\presets", "C:\\Users\\someone\\AppData\\Roaming", "%APPDATA%") == "D:\\presets"
+    assert shorten("D:\\presets", "", "%APPDATA%") == "D:\\presets"
 }
