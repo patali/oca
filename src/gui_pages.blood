@@ -785,7 +785,7 @@ priv fn device_page(app: App, mut v: ui.View<Msg>) {
                 fact(mut v, "firmware", "Firmware", app.firmware)
                 fact(mut v, "output", "Output", setting_label(oca.proto.output_name(app.state.output)))
                 fact(mut v, "connection", "Connection", "USB")
-                fact(mut v, "presets", "Presets in", app.root)
+                fact(mut v, "presets", "Presets in", app.root_shown)
             }
             tile(mut v, "filter", w - GAP - left, false) { mut v =>
                 title(mut v, "title", "Digital filter")

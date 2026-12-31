@@ -71,6 +71,8 @@ pub struct App {
     firmware: str,
     model: str,
     root: str,
+    /// `root` as the Device page shows it.
+    root_shown: str,
     presets: Vec<oca.store.Preset>,
     /// Parallel to `presets`: whether the device is set to that preset now.
     in_use: Vec<bool>,
@@ -111,6 +113,7 @@ priv fn App.new(root: str) -> App {
         firmware: "",
         model: "Sound Blaster G8",
         root: root.clone(),
+        root_shown: root.clone(),
         presets: [],
         in_use: [],
         names: blank.clone(),
@@ -674,6 +677,7 @@ pub fn run(tab: u64, software: bool) -> u8 needs { ui.WindowHost, oca.hid.HidSys
         let _ = oca.mem.draw_in_software()
     }
     let app: App = App.new(oca.store.root())
+    app.root_shown = oca.store.shown_root(app.root, std.sys.Env.var_non_empty("APPDATA") ?? "")
     app.tab = tab
     load_presets(mut app)
     connect(mut app)

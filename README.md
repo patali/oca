@@ -14,9 +14,13 @@ stay open (see Known limits for what happens after an unplug).
 
 oca is an independent project. It is not made or endorsed by Creative Technology.
 
-![The Sound page](docs/sound.png)
+![The Sound page: sound modes, the Acoustic Engine effects, Scout Mode and Direct Mode](docs/sound.png)
 
-![The Microphone page](docs/microphone.png)
+| Equalizer | Microphone |
+| :---: | :---: |
+| ![The Equalizer page: ten bands and a pre-amp, with a curve drawn through them](docs/equalizer.png) | ![The Microphone page: CrystalVoice, voice effects and the microphone equalizer](docs/microphone.png) |
+| **Mixer** | **Device** |
+| ![The Mixer page: Windows volumes, bit depth and sample rate, and monitoring](docs/mixer.png) | ![The Device page: the digital filter and the sound card's options](docs/device.png) |
 
 ## What it does
 

@@ -79,6 +79,17 @@ priv fn slug_of(bytes: [u8]) -> str {
 }
 
 /// Where presets are kept.
+/// A folder as it is shown to people: with `%APPDATA%` standing for `appdata` when the folder
+/// lies inside it. That is how Windows users know the place, and it keeps the user's name
+/// out of the window.
+pub fn shown_root(root: str, appdata: str) -> str {
+    let n: u64 = appdata.len()
+    if n > 0u64 && root.len() > n && std.text.lower(root).starts_with(std.text.lower(appdata)) {
+        return "%APPDATA%${root[n..root.len()]}"
+    }
+    root.clone()
+}
+
 pub fn root() -> str needs { std.sys.Env } {
     let home: Option<str> = std.sys.Env.var_non_empty("OCA_HOME")
     if home is .Some(dir) {
@@ -335,4 +346,11 @@ test "presets are saved, listed, renamed and deleted" {
         }
         assert outcome is .Ok(true)
     }
+}
+
+test "shows the preset folder without the user's name" {
+    assert shown_root("C:\\Users\\someone\\AppData\\Roaming\\oca", "C:\\Users\\someone\\AppData\\Roaming") == "%APPDATA%\\oca"
+    assert shown_root("c:\\users\\someone\\appdata\\roaming\\oca", "C:\\Users\\someone\\AppData\\Roaming") == "%APPDATA%\\oca"
+    assert shown_root("D:\\presets", "C:\\Users\\someone\\AppData\\Roaming") == "D:\\presets"
+    assert shown_root("D:\\presets", "") == "D:\\presets"
 }
