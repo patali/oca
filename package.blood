@@ -8,6 +8,12 @@ Package {
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
         Dep { name: "ui.app", source: .Blood, allow_ffi: true }
     ]
+    // What Windows shows for the programs: their icon (made by tools/make-icon.ps1) and names.
+    windows: Windows {
+        icon: "assets/oca.ico"
+        product: "oca"
+        description: "oca Sound Blaster control"
+    }
     // Windows-only for now: talks to the sound card's HID control interface through
     // hid.dll, cfgmgr32.dll and kernel32.dll, and to the Windows volume controls through
     // COM (ole32.dll). No C sources are compiled.

@@ -49,6 +49,26 @@ And some things it does not:
 Deliberately left out: **firmware updates**. A failed one can ruin the device, so oca never
 sends that command. Use Creative's updater for it.
 
+## Installing
+
+Run `oca-setup-<version>.exe`. It installs for the current Windows user only, so it does not
+ask for administrator rights:
+
+- the two programs go to `%LOCALAPPDATA%\Programs\oca`;
+- a shortcut, "oca - Sound Blaster G8", goes into the Start menu;
+- the folder is added to your PATH, so `oca` works in a new terminal;
+- oca appears in Settings > Apps > Installed apps, and is removed from there.
+
+Nothing is set to start with Windows. Removing oca takes back exactly what setup added and
+leaves your presets in `%APPDATA%\oca`.
+
+`oca-setup-<version>.exe /Q` installs without any dialogs. From a copy of the source,
+`powershell -ExecutionPolicy Bypass -File installer\install.ps1` does the same after a build;
+it takes `-Quiet`, `-NoPath`, `-Desktop`, `-CloseRunning` and `-Launch`. The zip next to the
+setup program holds the same files, to unpack anywhere and run without installing.
+
+The setup program is not signed. Windows will warn about it if it was downloaded.
+
 ## Using it
 
 Start `oca-ui.exe`. `oca-ui.exe equalizer` opens on that page (`sound`, `equalizer`,
@@ -92,6 +112,10 @@ It runs `blood check` and `blood test`, builds `oca.exe`, and makes `oca-ui.exe`
 same program marked as a windowed one, so no console opens). Pass `-Blood`, `-Llvm` and
 `-VcVars` if your tools live somewhere it does not find them, and `-SkipTests` to go faster.
 Close the window first: Windows will not overwrite a running `oca-ui.exe`.
+
+`.\package.ps1` then makes `dist\oca-setup-<version>.exe` and a zip. It uses IExpress, which is
+part of Windows, so there is nothing to download. The icon comes from `assets\oca.ico`;
+`tools\make-icon.ps1` draws it.
 
 ## Memory and CPU
 
