@@ -1,0 +1,430 @@
+/// Every setting by name. Effects, switches, features, the audio filter, the output and the
+/// mixer travel in different commands; this gives one way to list, read, write and store them.
+namespace oca.settings
+
+/// No setting has this name.
+pub struct Unknown {
+    name: str,
+}
+
+/// One setting as shown to a person.
+pub struct Row {
+    group: str,
+    name: str,
+    value: str,
+    accepts: str,
+}
+
+/// Everything the device reports about itself at one moment.
+pub struct State {
+    output: oca.proto.Output,
+    switches: oca.device.Switches,
+    params: Vec<oca.proto.Param>,
+    /// Parallel to `params`: the effect values of the active output.
+    values: Vec<f32>,
+    features: oca.device.Features,
+    filters: Vec<u16>,
+    filter: u16,
+    mixer: Vec<oca.device.MixerControl>,
+}
+
+/// The state of no device, for holding the place of one that has not been read yet.
+pub fn State.empty() -> State {
+    State {
+        output: .Speakers,
+        switches: oca.device.Switches { ids: [], mask: 0u64 },
+        params: [],
+        values: [],
+        features: oca.device.Features { supported: 0u32, on: 0u32 },
+        filters: [],
+        filter: 0u16,
+        mixer: [],
+    }
+}
+
+/// A stored setting. Effect parameters keep their exact device value; everything else its text.
+pub struct Item {
+    name: str,
+    number: f32 = 0.0f32,
+    text: str = "",
+    numeric: bool = true,
+}
+
+/// What `apply` did.
+pub struct Applied {
+    changed: u64,
+    /// Names that were not written, each with the reason.
+    skipped: Vec<str>,
+}
+
+priv fn on_off(on: bool) -> str {
+    if on { "on" } else { "off" }
+}
+
+priv fn group_of(param: oca.proto.Param) -> str {
+    if param.module == oca.proto.MOD_PLAYBACK {
+        "playback"
+    } else if param.module == oca.proto.MOD_MIC {
+        "microphone"
+    } else {
+        "decoder"
+    }
+}
+
+priv fn filter_choices(ids: [u16]) -> str {
+    let names: Vec<str> = []
+    for id in ids {
+        names.push(oca.proto.filter_name(id))
+    }
+    std.text.join(names, " | ")
+}
+
+pub fn read_state(mut link: oca.device.Link) -> State needs { oca.hid.HidSys } fails { oca.hid.HidError, oca.device.NoReply, oca.device.Refused } {
+    let output: oca.proto.Output = oca.device.output(mut link)?
+    let switches: oca.device.Switches = oca.device.switches(mut link)?
+    let params: Vec<oca.proto.Param> = oca.proto.params()
+    let values: Vec<f32> = oca.device.read_params(mut link, params.view_of())?
+    let features: oca.device.Features = oca.device.features(mut link)?
+    let filters: Vec<u16> = oca.device.filters(mut link)?
+    let filter: u16 = oca.device.filter(mut link)?
+    let mixer: Vec<oca.device.MixerControl> = oca.device.mixer(mut link)?
+    State { output, switches, params, values, features, filters, filter, mixer }
+}
+
+/// Every setting in display order, grouped.
+pub fn rows(state: State) -> Vec<Row> {
+    let out: Vec<Row> = []
+    out.push(Row { group: "output", name: "output", value: oca.proto.output_name(state.output), accepts: "speakers | headphones" })
+    for s in move oca.proto.switches() {
+        let on: Option<bool> = state.switches.is_on(s)
+        if on is .Some(v) {
+            out.push(Row { group: "switches", name: oca.proto.switch_name(s), value: on_off(v), accepts: "on | off" })
+        }
+    }
+    for i in 0..state.params.len() {
+        out.push(Row {
+            group: group_of(state.params[i]),
+            name: state.params[i].name.clone(),
+            value: oca.proto.format_value(state.params[i], state.values[i]),
+            accepts: oca.proto.accepts(state.params[i]),
+        })
+    }
+    for f in move oca.proto.features() {
+        if oca.proto.has_bit(state.features.supported, f.bit) {
+            out.push(Row { group: "device", name: f.name.clone(), value: on_off(oca.proto.has_bit(state.features.on, f.bit)), accepts: "on | off" })
+        }
+    }
+    out.push(Row { group: "device", name: "filter", value: oca.proto.filter_name(state.filter), accepts: filter_choices(state.filters.view_of()) })
+    for group in ["monitor", "hardware"] {
+        for c in state.mixer {
+            if control_group(c) == group {
+                out.push(Row { group: group.clone(), name: "${control_name(c)}-level", value: "${c.level}", accepts: "${c.min} to ${c.max}" })
+                out.push(Row { group: group.clone(), name: "${control_name(c)}-mute", value: on_off(c.muted), accepts: "on | off" })
+            }
+        }
+    }
+    out
+}
+
+/// The device's level controls come in two sorts: those that let an input be heard directly in
+/// the output, and those that hold the hardware's own copy of a Windows volume.
+priv fn control_group(c: oca.device.MixerControl) -> str {
+    if c.name.contains("-monitor") { "monitor" } else { "hardware" }
+}
+
+/// The name a level control goes by. The hardware's copies of the Windows volumes say so, to
+/// keep them apart from the Windows volumes themselves.
+priv fn control_name(c: oca.device.MixerControl) -> str {
+    if c.name.contains("-monitor") { c.name.clone() } else { "hardware-${c.name}" }
+}
+
+/// The value shown for `name` in `rows`, if there is such a setting.
+pub fn value_in(rows: [Row], name: str) -> Option<str> {
+    for r in rows {
+        if r.name == name {
+            return .Some(r.value.clone())
+        }
+    }
+    .None
+}
+
+/// `name` without `suffix`, when it ends with it and something is left.
+priv fn without(name: str, suffix: str) -> Option<str> {
+    if name.len() > suffix.len() && name.ends_with(suffix) {
+        return .Some(name[0u64..name.len() - suffix.len()].clone())
+    }
+    .None
+}
+
+priv fn control_named(controls: [oca.device.MixerControl], name: str) -> Option<u64> {
+    for i in 0..controls.len() {
+        if control_name(controls[i]) == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Reads the features again after one was changed. Some changes make the device restart its USB
+/// connection, so a lost link is reopened first.
+priv fn features_after_change(mut link: oca.device.Link) -> oca.device.Features needs { oca.hid.HidSys } fails { oca.hid.HidError, oca.device.NoDevice, oca.device.NoReply, oca.device.Refused } {
+    oca.hid.sleep_ms(150u32)
+    let read: Option<oca.device.Features> = try { .Some(oca.device.features(mut link)?) } catch {
+        oca.hid.HidError { .. } | oca.device.NoReply { .. } => .None,
+        _ => ?,
+    }
+    if read is .Some(f) {
+        return f
+    }
+    oca.hid.sleep_ms(500u32)
+    oca.device.reconnect(mut link, 10_000u64)?
+    oca.device.features(mut link)?
+}
+
+/// Reads one setting and returns its value as text.
+pub fn read(mut link: oca.device.Link, name: str) -> str needs { oca.hid.HidSys } fails { oca.hid.HidError, oca.device.NoReply, oca.device.Refused, Unknown } {
+    if name == "output" {
+        return oca.proto.output_name(oca.device.output(mut link)?)
+    }
+    let which: Option<oca.proto.Switch> = oca.proto.switch_named(name)
+    if which is .Some(s) {
+        let state: oca.device.Switches = oca.device.switches(mut link)?
+        let on: Option<bool> = state.is_on(s)
+        if on is .Some(v) {
+            return on_off(v)
+        }
+        fail Unknown { name: name.clone() }
+    }
+    let param: Option<oca.proto.Param> = oca.proto.find_param(name)
+    if param is .Some(p) {
+        let value: f32 = oca.device.read_param(mut link, p)?
+        return oca.proto.format_value(p, value)
+    }
+    let feature: Option<oca.proto.Feature> = oca.proto.feature_named(name)
+    if feature is .Some(f) {
+        let state: oca.device.Features = oca.device.features(mut link)?
+        if !oca.proto.has_bit(state.supported, f.bit) {
+            fail Unknown { name: name.clone() }
+        }
+        return on_off(oca.proto.has_bit(state.on, f.bit))
+    }
+    if name == "filter" {
+        return oca.proto.filter_name(oca.device.filter(mut link)?)
+    }
+    let level_of: Option<str> = without(name, "-level")
+    if level_of is .Some(control) {
+        let controls: Vec<oca.device.MixerControl> = oca.device.mixer(mut link)?
+        let at: Option<u64> = control_named(controls.view_of(), control)
+        if at is .Some(i) {
+            return "${controls[i].level}"
+        }
+    }
+    let mute_of: Option<str> = without(name, "-mute")
+    if mute_of is .Some(control) {
+        let controls: Vec<oca.device.MixerControl> = oca.device.mixer(mut link)?
+        let at: Option<u64> = control_named(controls.view_of(), control)
+        if at is .Some(i) {
+            return on_off(controls[i].muted)
+        }
+    }
+    fail Unknown { name: name.clone() }
+}
+
+/// Changes one setting from text and returns the value the device then reports.
+pub fn write(mut link: oca.device.Link, name: str, text: str) -> str needs { oca.hid.HidSys } fails { oca.hid.HidError, oca.device.NoDevice, oca.device.NoReply, oca.device.Refused, Unknown, oca.proto.BadValue } {
+    if name == "output" {
+        let .Some(target) = oca.proto.output_named(text) else {
+            fail oca.proto.BadValue { text: text.clone(), want: "speakers or headphones" }
+        }
+        return oca.proto.output_name(oca.device.select_output(mut link, target)?)
+    }
+    let which: Option<oca.proto.Switch> = oca.proto.switch_named(name)
+    if which is .Some(s) {
+        let on: bool = oca.proto.parse_toggle(text)?
+        oca.device.set_switch(mut link, s, on)?
+        let state: oca.device.Switches = oca.device.switches(mut link)?
+        let now: Option<bool> = state.is_on(s)
+        if now is .Some(v) {
+            return on_off(v)
+        }
+        fail Unknown { name: name.clone() }
+    }
+    let param: Option<oca.proto.Param> = oca.proto.find_param(name)
+    if param is .Some(p) {
+        let value: f32 = oca.proto.parse_text(p, text)?
+        let reported: f32 = oca.device.write_param(mut link, p, value)?
+        return oca.proto.format_value(p, reported)
+    }
+    let feature: Option<oca.proto.Feature> = oca.proto.feature_named(name)
+    if feature is .Some(f) {
+        let on: bool = oca.proto.parse_toggle(text)?
+        let before: oca.device.Features = oca.device.features(mut link)?
+        if !oca.proto.has_bit(before.supported, f.bit) {
+            fail Unknown { name: name.clone() }
+        }
+        oca.device.set_feature(mut link, f, on)?
+        let after: oca.device.Features = features_after_change(mut link)?
+        return on_off(oca.proto.has_bit(after.on, f.bit))
+    }
+    if name == "filter" {
+        let offered: Vec<u16> = oca.device.filters(mut link)?
+        let wanted: Option<u16> = oca.proto.filter_named(text)
+        if wanted is .Some(id) {
+            if offered.contains(id) {
+                oca.device.set_filter(mut link, id)?
+                return oca.proto.filter_name(oca.device.filter(mut link)?)
+            }
+        }
+        fail oca.proto.BadValue { text: text.clone(), want: "one of ${filter_choices(offered.view_of()).replace(" | ", ", ")}" }
+    }
+    let level_of: Option<str> = without(name, "-level")
+    if level_of is .Some(control) {
+        let controls: Vec<oca.device.MixerControl> = oca.device.mixer(mut link)?
+        let at: Option<u64> = control_named(controls.view_of(), control)
+        if at is .Some(i) {
+            let want: str = "a level from ${controls[i].min} to ${controls[i].max}"
+            let level: u64 = std.num.parse_u64(text) catch { std.Malformed { .. } | std.Overflow { .. } => std.u64.MAX }
+            if level < controls[i].min.to_u64() || level > controls[i].max.to_u64() {
+                fail oca.proto.BadValue { text: text.clone(), want }
+            }
+            oca.device.set_mixer_level(mut link, controls[i].index, level.to_u16())?
+            return "${oca.device.mixer_level(mut link, controls[i].index)?}"
+        }
+    }
+    let mute_of: Option<str> = without(name, "-mute")
+    if mute_of is .Some(control) {
+        let controls: Vec<oca.device.MixerControl> = oca.device.mixer(mut link)?
+        let at: Option<u64> = control_named(controls.view_of(), control)
+        if at is .Some(i) {
+            let muted: bool = oca.proto.parse_toggle(text)?
+            oca.device.set_mixer_mute(mut link, controls[i].index, muted)?
+            return on_off(oca.device.mixer_mute(mut link, controls[i].index)?)
+        }
+    }
+    fail Unknown { name: name.clone() }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Storing and restoring
+
+/// The effect values of the active output, exactly as the device holds them.
+pub fn effect_items(mut link: oca.device.Link) -> Vec<Item> needs { oca.hid.HidSys } fails { oca.hid.HidError, oca.device.NoReply, oca.device.Refused } {
+    let params: Vec<oca.proto.Param> = oca.proto.params()
+    let values: Vec<f32> = oca.device.read_params(mut link, params.view_of())?
+    let out: Vec<Item> = []
+    for i in 0..params.len() {
+        out.push(Item { name: params[i].name.clone(), number: values[i] })
+    }
+    out
+}
+
+/// Whether a device-wide setting belongs in a stored profile. Left out: the option that restarts
+/// the USB connection, and the hardware's copies of the computer's own volume sliders.
+pub fn is_storable(row: Row) -> bool {
+    match row.group {
+        "switches" => true,
+        "device" => row.name != "usb-audio-2",
+        "monitor" => true,
+        _ => false,
+    }
+}
+
+/// The device-wide settings worth storing, as text.
+pub fn device_items(state: State) -> Vec<Item> {
+    let out: Vec<Item> = []
+    for r in move rows(state) {
+        if is_storable(r) {
+            out.push(Item { name: r.name.clone(), text: r.value.clone(), numeric: false })
+        }
+    }
+    out
+}
+
+priv fn same(a: f32, b: f32) -> bool {
+    std.f32.abs(a - b) < 0.00001f32
+}
+
+/// Writes the stored effect values that differ from what the active output holds now.
+pub fn apply_effects(mut link: oca.device.Link, items: [Item], mut done: Applied) needs { oca.hid.HidSys } fails { oca.hid.HidError, oca.device.NoReply, oca.device.Refused } {
+    let wanted: Vec<oca.proto.Param> = []
+    let targets: Vec<f32> = []
+    for item in items {
+        if !item.numeric {
+            continue
+        }
+        let known: Option<oca.proto.Param> = oca.proto.find_param(item.name)
+        let .Some(param) = known else {
+            done.skipped.push("${item.name}: not a setting of this device")
+            continue
+        }
+        let value: f32 = item.number
+        if !oca.proto.in_range(param, value) {
+            done.skipped.push("${item.name}: stored value ${item.number} is out of range")
+            continue
+        }
+        wanted.push(param)
+        targets.push(value)
+    }
+    if wanted.is_empty() {
+        return
+    }
+    let current: Vec<f32> = oca.device.read_params(mut link, wanted.view_of())?
+    for i in 0..wanted.len() {
+        if !same(current[i], targets[i]) {
+            let _reported: f32 = oca.device.write_param(mut link, wanted[i], targets[i])?
+            done.changed += 1u64
+        }
+    }
+}
+
+/// Writes the stored device-wide settings that differ from the device's current state.
+pub fn apply_device(mut link: oca.device.Link, items: [Item], mut done: Applied) needs { oca.hid.HidSys } fails { oca.hid.HidError, oca.device.NoDevice, oca.device.NoReply, oca.device.Refused } {
+    let any: bool = false
+    for item in items {
+        if !item.numeric {
+            any = true
+        }
+    }
+    if !any {
+        return
+    }
+    let now: Vec<Row> = rows(read_state(mut link)?)
+    for item in items {
+        if item.numeric {
+            continue
+        }
+        let current: Option<str> = value_in(now.view_of(), item.name)
+        let .Some(shown) = current else {
+            done.skipped.push("${item.name}: not a setting of this device")
+            continue
+        }
+        if shown == item.text {
+            continue
+        }
+        let wrote: Option<str> = try { .Some(write(mut link, item.name, item.text)?) } catch {
+            Unknown { .. } | oca.proto.BadValue { .. } => .None,
+            _ => ?,
+        }
+        if wrote is .Some(_) {
+            done.changed += 1u64
+        } else {
+            done.skipped.push("${item.name}: '${item.text}' is not accepted")
+        }
+    }
+}
+
+test "storable settings leave out the risky and the mirrored ones" {
+    assert is_storable(Row { group: "switches", name: "scout-mode", value: "off", accepts: "" })
+    assert is_storable(Row { group: "device", name: "direct-mode", value: "off", accepts: "" })
+    assert !is_storable(Row { group: "device", name: "usb-audio-2", value: "on", accepts: "" })
+    assert is_storable(Row { group: "monitor", name: "mic-monitor-level", value: "1", accepts: "" })
+    assert !is_storable(Row { group: "hardware", name: "hardware-speakers-level", value: "4", accepts: "" })
+    assert !is_storable(Row { group: "playback", name: "surround", value: "on", accepts: "" })
+}
+
+test "splits mixer setting names" {
+    assert without("mic-monitor-level", "-level") == .Some("mic-monitor")
+    assert without("mic-monitor-mute", "-mute") == .Some("mic-monitor")
+    assert without("-level", "-level") is .None
+    assert without("filter", "-level") is .None
+}

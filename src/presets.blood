@@ -1,0 +1,440 @@
+/// Presets: which settings each kind holds, reading them from the device and writing them back.
+///
+/// The device keeps a separate set of effect values for speakers and for headphones, and only
+/// the active output's set can be read or written. Values meant for the other output are either
+/// written at once by switching over and back, or kept waiting until that output is next active.
+namespace oca.presets
+
+/// The kinds of preset. Each is a folder in the store and a command.
+pub fn kinds() -> Vec<str> {
+    ["eq", "mic-eq", "voice", "mode", "profile"]
+}
+
+
+/// What a kind is called in messages.
+pub fn title(kind: str) -> str {
+    match kind {
+        "eq" => "equalizer preset",
+        "mic-eq" => "microphone equalizer preset",
+        "voice" => "voice effect",
+        "mode" => "sound mode",
+        _ => "profile",
+    }
+}
+
+/// The on/off setting that belongs to a kind. Applying a preset of that kind turns it on.
+pub fn switch_of(kind: str) -> str {
+    match kind {
+        "eq" => "eq",
+        "mic-eq" => "mic-eq",
+        "voice" => "mic-voice-fx",
+        _ => "",
+    }
+}
+
+/// Whether presets of `kind` hold the effect setting `param`.
+pub fn covers(kind: str, param: oca.proto.Param) -> bool {
+    match kind {
+        "eq" => param.module == oca.proto.MOD_PLAYBACK && param.name.starts_with("eq-"),
+        "mic-eq" => param.name.starts_with("mic-eq-"),
+        "voice" => param.name.starts_with("mic-voice-") && param.name != "mic-voice-fx",
+        "mode" => param.module == oca.proto.MOD_PLAYBACK,
+        "profile" => true,
+        _ => false,
+    }
+}
+
+pub fn params_of(kind: str) -> Vec<oca.proto.Param> {
+    let out: Vec<oca.proto.Param> = []
+    for p in move oca.proto.params() {
+        if covers(kind, p) {
+            out.push(p)
+        }
+    }
+    out
+}
+
+priv fn zeroes(names: Vec<oca.proto.Param>) -> Vec<oca.settings.Item> {
+    let out: Vec<oca.settings.Item> = []
+    for p in names {
+        out.push(oca.settings.Item { name: p.name.clone(), number: 0.0f32 })
+    }
+    out
+}
+
+/// Presets that exist without any file: a flat equalizer for playback and microphone, and the
+/// voice settings that leave a voice unchanged.
+pub fn builtin(kind: str) -> Vec<oca.store.Preset> {
+    let out: Vec<oca.store.Preset> = []
+    match kind {
+        "eq" | "mic-eq" => {
+            let flat: oca.store.Preset = oca.store.Preset.new(kind, "Flat")
+            flat.any = zeroes(params_of(kind))
+            out.push(flat)
+        },
+        "voice" => {
+            let neutral: oca.store.Preset = oca.store.Preset.new(kind, "Neutral")
+            let values: [f32; 8] = [400.0f32, 1400.0f32, 2000.0f32, 1.0f32, 1.0f32, 1.0f32, 0.0f32, 0.0f32]
+            let wanted: Vec<oca.proto.Param> = params_of(kind)
+            for i in 0..std.num.min(wanted.len(), 8u64) {
+                neutral.any.push(oca.settings.Item { name: wanted[i].name.clone(), number: values[i] })
+            }
+            out.push(neutral)
+        },
+        _ => {},
+    }
+    out
+}
+
+/// Every preset of a kind: the stored ones, and the built-in ones no stored preset replaces.
+pub fn all(root: str, kind: str) -> Vec<oca.store.Preset> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let stored: Vec<oca.store.Preset> = oca.store.all(root, kind)?
+    let out: Vec<oca.store.Preset> = []
+    for b in move builtin(kind) {
+        let replaced: bool = false
+        for s in stored {
+            if oca.store.slug(s.name) == oca.store.slug(b.name) {
+                replaced = true
+            }
+        }
+        if !replaced {
+            out.push(b)
+        }
+    }
+    for s in move stored {
+        out.push(s)
+    }
+    out
+}
+
+pub fn find(root: str, kind: str, name: str) -> oca.store.Preset needs { std.sys.Fs } fails { std.sys.IoError, oca.store.BadFile, oca.store.Missing } {
+    if oca.store.exists(root, kind, name) {
+        return oca.store.load(root, kind, name)?
+    }
+    for b in move builtin(kind) {
+        if oca.store.slug(b.name) == oca.store.slug(name) {
+            return b
+        }
+    }
+    fail oca.store.Missing { kind: kind.clone(), name: name.clone() }
+}
+
+priv fn index_of(items: [oca.settings.Item], name: str) -> Option<u64> {
+    for i in 0..items.len() {
+        if items[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Adds `items` to `into`. Where both name a setting, the value from `items` wins.
+pub fn merge(mut into: Vec<oca.settings.Item>, items: [oca.settings.Item]) {
+    for item in items {
+        let at: Option<u64> = index_of(into.view_of(), item.name)
+        if at is .Some(i) {
+            into[i] = item.clone()
+        } else {
+            into.push(item.clone())
+        }
+    }
+}
+
+/// Whether every value in `wanted` is what `current` holds. Nothing wanted matches nothing.
+pub fn matches(wanted: [oca.settings.Item], current: [oca.settings.Item]) -> bool {
+    if wanted.is_empty() {
+        return false
+    }
+    for w in wanted {
+        let at: Option<u64> = index_of(current, w.name)
+        let .Some(i) = at else {
+            return false
+        }
+        // Small values must agree closely; large ones (frequencies) within half a percent,
+        // because the device rounds them to its own steps.
+        if std.f32.abs(current[i].number - w.number) > 0.005f32 + 0.005f32 * std.f32.abs(w.number) {
+            return false
+        }
+    }
+    true
+}
+
+/// The preset's values for `output`, with the kind's on/off setting turned on.
+pub fn items_for(preset: oca.store.Preset, output: oca.proto.Output) -> Vec<oca.settings.Item> {
+    let items: Vec<oca.settings.Item> = preset.for_output(output)
+    let switch: str = switch_of(preset.kind)
+    if !items.is_empty() && !switch.is_empty() {
+        merge(mut items, [oca.settings.Item { name: switch, number: 1.0f32 }])
+    }
+    items
+}
+
+/// The lines that describe a preset's contents.
+pub fn describe(preset: oca.store.Preset) -> Vec<str> {
+    let out: Vec<str> = []
+    describe_section(mut out, "either output", preset.any.view_of())
+    describe_section(mut out, "speakers", preset.speakers.view_of())
+    describe_section(mut out, "headphones", preset.headphones.view_of())
+    describe_section(mut out, "device", preset.device.view_of())
+    out
+}
+
+priv fn describe_section(mut out: Vec<str>, heading: str, items: [oca.settings.Item]) {
+    if items.is_empty() {
+        return
+    }
+    out.push(heading.clone())
+    for item in items {
+        let known: Option<oca.proto.Param> = oca.proto.find_param(item.name)
+        let shown: str = if !item.numeric {
+            item.text.clone()
+        } else if known is .Some(p) {
+            oca.proto.format_value(p, item.number)
+        } else {
+            "${item.number}"
+        }
+        let name: str = item.name.clone()
+        while name.len() < 30u64 {
+            name.push(" ")
+        }
+        out.push("  $name$shown")
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Values waiting for the output that was not active
+
+priv fn pending_path(root: str) -> str {
+    oca.store.join(root, "pending.json")
+}
+
+/// The values waiting for each output. Empty when nothing waits.
+pub fn pending(root: str) -> oca.store.Preset needs { std.sys.Fs } {
+    let text: Option<str> = try { .Some(std.sys.Fs.read_text(pending_path(root))?) } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => .None,
+    }
+    if text is .Some(t) {
+        let decoded: Option<oca.store.Preset> = oca.store.decode(t)
+        if decoded is .Some(p) {
+            return p
+        }
+    }
+    oca.store.Preset.new("pending", "pending")
+}
+
+priv fn keep_pending(root: str, waiting: oca.store.Preset) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path: str = pending_path(root)
+    if waiting.speakers.is_empty() && waiting.headphones.is_empty() {
+        let there: bool = std.sys.Fs.exists(path)?
+        if there {
+            std.sys.Fs.remove(path)?
+        }
+        return
+    }
+    std.sys.Fs.make_dir_all(root)?
+    std.sys.write_text(path, oca.store.encode(waiting))?
+}
+
+/// Forgets everything that waits.
+pub fn clear_pending(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    keep_pending(root, oca.store.Preset.new("pending", "pending"))?
+}
+
+/// Keeps `items` waiting for `output`.
+priv fn remember(root: str, output: oca.proto.Output, items: [oca.settings.Item]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let waiting: oca.store.Preset = pending(root)
+    match output {
+        .Speakers => merge(mut waiting.speakers, items),
+        .Headphones => merge(mut waiting.headphones, items),
+    }
+    keep_pending(root, waiting)?
+}
+
+/// Writes `items` to `output`, which must be the active one. Values that were waiting for this
+/// output are written as well, and `items` win where both name a setting.
+priv fn write_output(mut link: oca.device.Link, root: str, output: oca.proto.Output, items: [oca.settings.Item], mut done: oca.settings.Applied) needs { oca.hid.HidSys, std.sys.Fs } fails { oca.hid.HidError, oca.device.NoReply, oca.device.Refused, std.sys.IoError } {
+    let waiting: oca.store.Preset = pending(root)
+    let all: Vec<oca.settings.Item> = match output {
+        .Speakers => waiting.speakers.clone(),
+        .Headphones => waiting.headphones.clone(),
+    }
+    let had_waiting: bool = !all.is_empty()
+    merge(mut all, items)
+    oca.settings.apply_effects(mut link, all.view_of(), mut done)?
+    if had_waiting {
+        match output {
+            .Speakers => waiting.speakers.clear(),
+            .Headphones => waiting.headphones.clear(),
+        }
+        keep_pending(root, waiting)?
+    }
+}
+
+/// Writes whatever waits for the output that is active now. Call this before changing effect
+/// settings and after switching output.
+pub fn settle(mut link: oca.device.Link, root: str, mut done: oca.settings.Applied) needs { oca.hid.HidSys, std.sys.Fs } fails { oca.hid.HidError, oca.device.NoReply, oca.device.Refused, std.sys.IoError } {
+    let waiting: oca.store.Preset = pending(root)
+    if waiting.speakers.is_empty() && waiting.headphones.is_empty() {
+        return
+    }
+    let active: oca.proto.Output = oca.device.output(mut link)?
+    write_output(mut link, root, active, [], mut done)?
+}
+
+// ---------------------------------------------------------------------------------------------
+// Reading from and writing to the device
+
+/// The kind's settings as the active output holds them now.
+pub fn capture(mut link: oca.device.Link, kind: str) -> Vec<oca.settings.Item> needs { oca.hid.HidSys } fails { oca.hid.HidError, oca.device.NoReply, oca.device.Refused } {
+    let wanted: Vec<oca.proto.Param> = params_of(kind)
+    let values: Vec<f32> = oca.device.read_params(mut link, wanted.view_of())?
+    let out: Vec<oca.settings.Item> = []
+    for i in 0..wanted.len() {
+        out.push(oca.settings.Item { name: wanted[i].name.clone(), number: values[i] })
+    }
+    out
+}
+
+/// Makes a preset from the device's current settings. With `both`, each output's values are
+/// kept apart, which takes a brief switch to the other output and back.
+pub fn snapshot(mut link: oca.device.Link, kind: str, name: str, both: bool) -> oca.store.Preset needs { oca.hid.HidSys } fails { oca.hid.HidError, oca.device.NoReply, oca.device.Refused } {
+    let preset: oca.store.Preset = oca.store.Preset.new(kind, name)
+    if both {
+        let active: oca.proto.Output = oca.device.output(mut link)?
+        let here: Vec<oca.settings.Item> = capture(mut link, kind)?
+        let other: oca.proto.Output = oca.proto.other_output(active)
+        let _there: oca.proto.Output = oca.device.select_output(mut link, other)?
+        // Whatever happens while reading, go back to the output that was active.
+        let read: Option<Vec<oca.settings.Item>> = try { .Some(capture(mut link, kind)?) } catch {
+            oca.hid.HidError { .. } | oca.device.NoReply { .. } | oca.device.Refused { .. } => .None,
+        }
+        let _back: oca.proto.Output = oca.device.select_output(mut link, active)?
+        let .Some(there) = move read else {
+            fail oca.device.NoReply { what: "the other output's settings" }
+        }
+        match active {
+            .Speakers => {
+                preset.speakers = here
+                preset.headphones = there
+            },
+            .Headphones => {
+                preset.headphones = here
+                preset.speakers = there
+            },
+        }
+    } else {
+        preset.any = capture(mut link, kind)?
+    }
+    if kind == "profile" {
+        preset.device = oca.settings.device_items(oca.settings.read_state(mut link)?)
+    }
+    preset
+}
+
+/// Applies a preset. The active output gets its values now. Values for the other output are
+/// written now too when `both` is set, by switching over and back; otherwise they wait until
+/// that output is active. Returns the output whose values were left waiting, if any.
+pub fn apply(mut link: oca.device.Link, root: str, preset: oca.store.Preset, both: bool, mut done: oca.settings.Applied) -> Option<oca.proto.Output> needs { oca.hid.HidSys, std.sys.Fs } fails { oca.hid.HidError, oca.device.NoDevice, oca.device.NoReply, oca.device.Refused, std.sys.IoError } {
+    let active: oca.proto.Output = oca.device.output(mut link)?
+    let now: Vec<oca.settings.Item> = items_for(preset, active)
+    write_output(mut link, root, active, now.view_of(), mut done)?
+    let other: oca.proto.Output = oca.proto.other_output(active)
+    let waiting: Option<oca.proto.Output> = .None
+    if preset.has_own(other) || (both && !preset.any.is_empty()) {
+        let later: Vec<oca.settings.Item> = items_for(preset, other)
+        if both {
+            let _there: oca.proto.Output = oca.device.select_output(mut link, other)?
+            let wrote: Option<oca.settings.Applied> = try {
+                let part: oca.settings.Applied = oca.settings.Applied { changed: 0u64, skipped: [] }
+                write_output(mut link, root, other, later.view_of(), mut part)?
+                .Some(part)
+            } catch {
+                oca.hid.HidError { .. } | oca.device.NoReply { .. } | oca.device.Refused { .. } | std.sys.IoError { .. } => .None,
+            }
+            let _back: oca.proto.Output = oca.device.select_output(mut link, active)?
+            let .Some(part) = move wrote else {
+                fail oca.device.NoReply { what: "the other output's settings" }
+            }
+            done.changed += part.changed
+            for s in part.skipped {
+                if !done.skipped.contains(s) {
+                    done.skipped.push(s.clone())
+                }
+            }
+        } else {
+            remember(root, other, later.view_of())?
+            waiting = .Some(other)
+        }
+    }
+    oca.settings.apply_device(mut link, preset.device.view_of(), mut done)?
+    waiting
+}
+
+test "each kind holds the right settings" {
+    assert params_of("eq").len() == 11u64
+    assert params_of("mic-eq").len() == 8u64
+    assert params_of("voice").len() == 8u64
+    assert params_of("mode").len() == 24u64
+    assert params_of("profile").len() == oca.proto.params().len()
+    assert params_of("nothing").is_empty()
+}
+
+test "merge lets the newer value win" {
+    let into: Vec<oca.settings.Item> = [oca.settings.Item { name: "eq", number: 0.0f32 }, oca.settings.Item { name: "bass", number: 1.0f32 }]
+    merge(mut into, [oca.settings.Item { name: "eq", number: 1.0f32 }, oca.settings.Item { name: "surround", number: 1.0f32 }])
+    assert into.len() == 3u64
+    assert into[0u64].name == "eq" && into[0u64].number == 1.0f32
+    assert into[2u64].name == "surround"
+}
+
+test "matches compares only what the preset holds" {
+    let current: Vec<oca.settings.Item> = [oca.settings.Item { name: "eq-31hz", number: 3.0f32 }, oca.settings.Item { name: "eq-62hz", number: 4.0f32 }]
+    assert matches([oca.settings.Item { name: "eq-31hz", number: 3.001f32 }], current.view_of())
+    assert !matches([oca.settings.Item { name: "eq-31hz", number: 2.0f32 }], current.view_of())
+    assert !matches([oca.settings.Item { name: "eq-1khz", number: 0.0f32 }], current.view_of())
+    assert !matches([], current.view_of())
+}
+
+test "applying a preset turns its effect on" {
+    let flat: Vec<oca.store.Preset> = builtin("eq")
+    let items: Vec<oca.settings.Item> = items_for(flat[0u64], .Speakers)
+    assert items.len() == 12u64
+    assert items[11u64].name == "eq" && items[11u64].number == 1.0f32
+    let mode: oca.store.Preset = oca.store.Preset.new("mode", "m")
+    mode.any.push(oca.settings.Item { name: "surround", number: 0.0f32 })
+    assert items_for(mode, .Speakers).len() == 1u64
+}
+
+test "the neutral voice is built in" {
+    let voices: Vec<oca.store.Preset> = builtin("voice")
+    assert voices.len() == 1u64 && voices[0u64].name == "Neutral"
+    assert voices[0u64].any.len() == 8u64
+    assert voices[0u64].any[0u64].name == "mic-voice-formant-1" && voices[0u64].any[0u64].number == 400.0f32
+    assert builtin("mode").is_empty()
+}
+
+test "waiting values are kept per output and cleared" {
+    provide { std.sys.MemFs } {
+        let root: str = "oca-test"
+        let outcome: Result<bool, std.sys.IoError> = try {
+            remember(root, .Speakers, [oca.settings.Item { name: "eq", number: 1.0f32 }])?
+            remember(root, .Speakers, [oca.settings.Item { name: "eq", number: 0.0f32 }, oca.settings.Item { name: "bass", number: 1.0f32 }])?
+            let waiting: oca.store.Preset = pending(root)
+            let kept: bool = waiting.speakers.len() == 2u64 && waiting.speakers[0u64].number == 0.0f32 && waiting.headphones.is_empty()
+            clear_pending(root)?
+            kept && pending(root).speakers.is_empty()
+        }
+        assert outcome is .Ok(true)
+    }
+}
+
+test "describe formats values the way the device settings are shown" {
+    let p: oca.store.Preset = oca.store.Preset.new("mode", "m")
+    p.headphones.push(oca.settings.Item { name: "surround-level", number: 0.25f32 })
+    p.device.push(oca.settings.Item { name: "scout-mode", text: "off", numeric: false })
+    let lines: Vec<str> = describe(p)
+    assert lines.len() == 4u64
+    assert lines[0u64] == "headphones"
+    assert lines[1u64] == "  surround-level                25%"
+    assert lines[3u64] == "  scout-mode                    off"
+}

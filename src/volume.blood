@@ -1,0 +1,328 @@
+/// The sound card's Windows controls as settings: `speakers-volume`, `speakers-mute` and
+/// `speakers-format`, `external-mic-volume` and so on, three per playback or recording endpoint.
+namespace oca.volume
+
+/// Endpoints belong to the sound card when their device name contains this.
+pub const OWNER: str = "Sound Blaster G8"
+
+/// The setting name for an endpoint: `External Mic` and `volume` give `external-mic-volume`.
+pub fn setting(endpoint: str, what: str) -> str {
+    "${oca.store.slug(endpoint)}-$what"
+}
+
+/// A volume from 0.0 to 1.0 as a whole percentage.
+pub fn percent(volume: f32) -> u64 {
+    (std.f32.clamp(volume, 0.0f32, 1.0f32) * 100.0f32 + 0.5f32).to_u64()
+}
+
+priv fn on_off(on: bool) -> str {
+    if on { "on" } else { "off" }
+}
+
+/// The volume settings in display order: playback first, each endpoint's level then its mute.
+pub fn rows(endpoints: [oca.audio.Endpoint]) -> Vec<oca.settings.Row> {
+    let out: Vec<oca.settings.Row> = []
+    for e in endpoints {
+        out.push(oca.settings.Row { group: "volume", name: setting(e.name, "volume"), value: "${percent(e.volume)}%", accepts: "0% to 100%, or a step such as +5" })
+        out.push(oca.settings.Row { group: "volume", name: setting(e.name, "mute"), value: on_off(e.muted), accepts: "on | off" })
+    }
+    out
+}
+
+/// A sample rate in kilohertz: 48000 gives `48`, 44100 gives `44.1`.
+pub fn kilohertz(rate: u32) -> str {
+    let tenths: u32 = (rate % 1000u32) / 100u32
+    if tenths == 0u32 { "${rate / 1000u32}" } else { "${rate / 1000u32}.$tenths" }
+}
+
+/// A format in words: `24-bit, 48 kHz`.
+pub fn format_text(f: oca.audio.Format) -> str {
+    if f.rate == 0u32 {
+        return "unknown"
+    }
+    "${f.bits}-bit, ${kilohertz(f.rate)} kHz"
+}
+
+/// The formats in `choices` in words, separated by semicolons.
+pub fn format_list(choices: [oca.audio.Format]) -> str {
+    let out: str = ""
+    for c in choices {
+        if !out.is_empty() {
+            out.push("; ")
+        }
+        out.push(format_text(c))
+    }
+    out
+}
+
+/// The format settings in display order, one per endpoint.
+pub fn format_rows(endpoints: [oca.audio.Endpoint]) -> Vec<oca.settings.Row> {
+    let out: Vec<oca.settings.Row> = []
+    for e in endpoints {
+        out.push(oca.settings.Row { group: "format", name: setting(e.name, "format"), value: format_text(e.format), accepts: "bit depth and sample rate, such as 24/96; 'oca format' lists what each endpoint offers" })
+    }
+    out
+}
+
+/// The numbers written in a text, in order: `24-bit, 44.1 kHz` gives 24 and 44.1.
+priv fn numbers_in(bytes: [u8]) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let digits: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0..bytes.len() + 1u64 {
+        let b: u8 = if i < bytes.len() { bytes[i] } else { ' ' }
+        if (b >= '0' && b <= '9') || (b == '.' && digits.len() > 0u64) {
+            digits.push_byte(b)
+        } else if digits.len() > 0u64 {
+            let text: str = digits.to_str() ?? ""
+            let n: f64 = std.num.parse_f64(text) catch { std.Malformed { .. } => -1.0f64 }
+            out.push(n)
+            digits = std.bytes.Bytes.new()
+        }
+    }
+    out
+}
+
+/// A format given as text: a bit depth and a sample rate in either order, as in `24/96`,
+/// `24/96000` or `24-bit, 44.1 kHz`. One of the two alone keeps the other as in `current`.
+pub fn parse_format(text: str, current: oca.audio.Format) -> oca.audio.Format fails { oca.proto.BadValue } {
+    let want: str = "a bit depth and a sample rate, such as 24/96 or 16/44.1"
+    let numbers: Vec<f64> = numbers_in(text)
+    if numbers.is_empty() || numbers.len() > 2u64 {
+        fail oca.proto.BadValue { text: text.clone(), want }
+    }
+    let out: oca.audio.Format = current
+    let bits_given: bool = false
+    for n in move numbers {
+        if !bits_given && (n == 16.0f64 || n == 24.0f64 || n == 32.0f64) {
+            out.bits = n.to_u16()
+            bits_given = true
+        } else if n >= 8.0f64 && n < 1000.0f64 {
+            // Given in kilohertz.
+            out.rate = (n * 1000.0f64 + 0.5f64).to_u32()
+        } else if n >= 8000.0f64 && n <= 768000.0f64 {
+            out.rate = n.to_u32()
+        } else {
+            fail oca.proto.BadValue { text: text.clone(), want }
+        }
+    }
+    out
+}
+
+/// A volume given as text: `40` or `40%`, or a step from `current` such as `+5` or `-5`.
+pub fn parse_volume(text: str, current: f32) -> f32 fails { oca.proto.BadValue } {
+    let want: str = "a volume from 0 to 100, or a step such as +5 or -5"
+    let digits: str = std.text.trim(text).replace("%", "")
+    let up: bool = digits.starts_with("+")
+    let down: bool = digits.starts_with("-")
+    if up || down {
+        digits = digits[1u64..digits.len()].clone()
+    }
+    let amount: f64 = std.num.parse_f64(digits) catch { std.Malformed { .. } => -1.0f64 }
+    if amount < 0.0f64 || amount > 100.0f64 {
+        fail oca.proto.BadValue { text: text.clone(), want }
+    }
+    let step: f32 = amount.to_f32() / 100.0f32
+    if up {
+        return std.f32.clamp(current + step, 0.0f32, 1.0f32)
+    }
+    if down {
+        return std.f32.clamp(current - step, 0.0f32, 1.0f32)
+    }
+    step
+}
+
+/// The endpoint and the part of it (`volume` or `mute`) that a setting name refers to.
+priv fn find(endpoints: [oca.audio.Endpoint], name: str, what: str) -> Option<u64> {
+    for i in 0..endpoints.len() {
+        if setting(endpoints[i].name, what) == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Whether `name` could be one of the Windows settings at all. Lets callers skip asking
+/// Windows for settings that plainly belong to the device.
+pub fn is_candidate(name: str) -> bool {
+    !name.starts_with("hardware-") && !name.contains("-monitor-") && (name.ends_with("-volume") || name.ends_with("-mute") || name.ends_with("-format"))
+}
+
+/// The sound card's endpoints, or none when Windows cannot be asked.
+pub fn endpoints() -> Vec<oca.audio.Endpoint> needs { std.Unsafe, oca.audio.AudioSys } {
+    oca.audio.endpoints(OWNER) catch { oca.audio.AudioError { .. } => [] }
+}
+
+/// Reads a volume setting. `None` when `name` is not one.
+pub fn read(name: str) -> Option<str> needs { std.Unsafe, oca.audio.AudioSys } fails { oca.audio.AudioError } {
+    if !is_candidate(name) {
+        return .None
+    }
+    let all: Vec<oca.audio.Endpoint> = oca.audio.endpoints(OWNER)?
+    let level: Option<u64> = find(all.view_of(), name, "volume")
+    if level is .Some(i) {
+        return .Some("${percent(all[i].volume)}%")
+    }
+    let mute: Option<u64> = find(all.view_of(), name, "mute")
+    if mute is .Some(i) {
+        return .Some(on_off(all[i].muted))
+    }
+    let format: Option<u64> = find(all.view_of(), name, "format")
+    if format is .Some(i) {
+        return .Some(format_text(all[i].format))
+    }
+    .None
+}
+
+/// Whether `choices` holds this sample rate and bit depth.
+pub fn offers(choices: [oca.audio.Format], wanted: oca.audio.Format) -> bool {
+    for c in choices {
+        if c.rate == wanted.rate && c.bits == wanted.bits {
+            return true
+        }
+    }
+    false
+}
+
+/// Changes the format Windows runs an endpoint at, after checking the endpoint offers it.
+/// Does nothing when it runs at that format already.
+pub fn change_format(id: str, text: str) needs { std.Unsafe, oca.audio.AudioSys } fails { oca.audio.AudioError, oca.proto.BadValue } {
+    let quality: oca.audio.Quality = oca.audio.quality(id)?
+    let wanted: oca.audio.Format = parse_format(text, quality.current)?
+    if wanted.rate == quality.current.rate && wanted.bits == quality.current.bits {
+        return
+    }
+    if !offers(quality.choices.view_of(), wanted) {
+        let want: str = if quality.choices.is_empty() { "a format the endpoint offers; Windows reports none, which happens when programs are not allowed exclusive use of it" } else { "one of: ${format_list(quality.choices.view_of())}" }
+        fail oca.proto.BadValue { text: text.clone(), want }
+    }
+    oca.audio.set_format(id, wanted)?
+}
+
+/// Changes a volume setting and returns what Windows then reports. `None` when `name` is not one.
+pub fn write(name: str, text: str) -> Option<str> needs { std.Unsafe, oca.audio.AudioSys } fails { oca.audio.AudioError, oca.proto.BadValue } {
+    if !is_candidate(name) {
+        return .None
+    }
+    let all: Vec<oca.audio.Endpoint> = oca.audio.endpoints(OWNER)?
+    let level: Option<u64> = find(all.view_of(), name, "volume")
+    if level is .Some(i) {
+        oca.audio.set_volume(all[i].id, parse_volume(text, all[i].volume)?)?
+        return read(name)?
+    }
+    let mute: Option<u64> = find(all.view_of(), name, "mute")
+    if mute is .Some(i) {
+        oca.audio.set_mute(all[i].id, oca.proto.parse_toggle(text)?)?
+        return read(name)?
+    }
+    let format: Option<u64> = find(all.view_of(), name, "format")
+    if format is .Some(i) {
+        change_format(all[i].id, text)?
+        return read(name)?
+    }
+    .None
+}
+
+/// Mutes the sound card's playback for a moment, so that a brief switch to the other output is
+/// not heard there. Returns the endpoint to hand to `unhush`, or nothing when playback was
+/// already muted or Windows could not be asked.
+pub fn hush() -> str needs { std.Unsafe, oca.audio.AudioSys } {
+    for e in move endpoints() {
+        if !e.recording && !e.muted {
+            let muted: bool = try {
+                oca.audio.set_mute(e.id, true)?
+                true
+            } catch { oca.audio.AudioError { .. } => false }
+            if muted {
+                return e.id.clone()
+            }
+        }
+    }
+    ""
+}
+
+/// Undoes `hush`.
+pub fn unhush(id: str) needs { std.Unsafe, oca.audio.AudioSys } {
+    if !id.is_empty() {
+        // Best effort: this runs while another failure is already being reported, and an
+        // endpoint that has gone away has nothing left to unmute.
+        oca.audio.set_mute(id, false) catch { oca.audio.AudioError { .. } => {} }
+    }
+}
+
+test "names volume settings after their endpoint" {
+    assert setting("External Mic", "volume") == "external-mic-volume"
+    assert setting("What U Hear", "mute") == "what-u-hear-mute"
+    assert setting("SPDIF In", "volume") == "spdif-in-volume"
+}
+
+test "shows volumes as whole percentages" {
+    assert percent(0.403f32) == 40u64
+    assert percent(0.506f32) == 51u64
+    assert percent(1.5f32) == 100u64
+    assert percent(-0.2f32) == 0u64
+}
+
+test "parses absolute volumes and steps" {
+    let outcome: Result<bool, oca.proto.BadValue> = try {
+        let a: f32 = parse_volume("40", 0.1f32)?
+        let b: f32 = parse_volume("55%", 0.1f32)?
+        let up: f32 = parse_volume("+5", 0.4f32)?
+        let down: f32 = parse_volume("-50", 0.4f32)?
+        let top: f32 = parse_volume("+80", 0.4f32)?
+        percent(a) == 40u64 && percent(b) == 55u64 && percent(up) == 45u64 && down == 0.0f32 && top == 1.0f32
+    }
+    assert outcome is .Ok(true)
+    let high: Result<f32, oca.proto.BadValue> = try parse_volume("140", 0.5f32)
+    assert high is .Err(_)
+    let words: Result<f32, oca.proto.BadValue> = try parse_volume("loud", 0.5f32)
+    assert words is .Err(_)
+}
+
+test "writes formats in words" {
+    assert format_text(oca.audio.Format { rate: 48000u32, bits: 24u16, channels: 2u16 }) == "24-bit, 48 kHz"
+    assert format_text(oca.audio.Format { rate: 44100u32, bits: 16u16, channels: 2u16 }) == "16-bit, 44.1 kHz"
+    assert format_text(oca.audio.Format { rate: 352800u32, bits: 32u16, channels: 2u16 }) == "32-bit, 352.8 kHz"
+    assert format_text(oca.audio.Format {}) == "unknown"
+}
+
+test "parses formats however they are written" {
+    let now: oca.audio.Format = oca.audio.Format { rate: 48000u32, bits: 24u16, channels: 2u16 }
+    let outcome: Result<bool, oca.proto.BadValue> = try {
+        let a: oca.audio.Format = parse_format("24/96", now)?
+        let b: oca.audio.Format = parse_format("16-bit, 44.1 kHz", now)?
+        let c: oca.audio.Format = parse_format("192000 32", now)?
+        let rate_only: oca.audio.Format = parse_format("88.2", now)?
+        let bits_only: oca.audio.Format = parse_format("32", now)?
+        a.bits == 24u16 && a.rate == 96000u32 && a.channels == 2u16 && b.bits == 16u16 && b.rate == 44100u32 && c.bits == 32u16 && c.rate == 192000u32 && rate_only.bits == 24u16 && rate_only.rate == 88200u32 && bits_only.bits == 32u16 && bits_only.rate == 48000u32
+    }
+    assert outcome is .Ok(true)
+    let words: Result<oca.audio.Format, oca.proto.BadValue> = try parse_format("best", now)
+    assert words is .Err(_)
+    let many: Result<oca.audio.Format, oca.proto.BadValue> = try parse_format("24/96/2", now)
+    assert many is .Err(_)
+    let tiny: Result<oca.audio.Format, oca.proto.BadValue> = try parse_format("24/3", now)
+    assert tiny is .Err(_)
+}
+
+test "knows which formats an endpoint offers" {
+    let choices: Vec<oca.audio.Format> = [oca.audio.Format { rate: 48000u32, bits: 16u16, channels: 2u16 }, oca.audio.Format { rate: 96000u32, bits: 24u16, channels: 2u16 }]
+    assert offers(choices.view_of(), oca.audio.Format { rate: 96000u32, bits: 24u16, channels: 0u16 })
+    assert !offers(choices.view_of(), oca.audio.Format { rate: 96000u32, bits: 16u16, channels: 2u16 })
+    assert format_list(choices.view_of()) == "16-bit, 48 kHz; 24-bit, 96 kHz"
+}
+
+test "tells volume settings from the device's own" {
+    assert is_candidate("speakers-format")
+    assert is_candidate("speakers-volume") && is_candidate("line-in-mute")
+    assert !is_candidate("hardware-speakers-mute")
+    assert !is_candidate("mic-monitor-mute")
+    assert !is_candidate("surround")
+}
+
+test "lists a level and a mute per endpoint" {
+    let e: oca.audio.Endpoint = oca.audio.Endpoint { id: "x", name: "External Mic", recording: true, volume: 0.51f32, decibels: -4.3f32, muted: true, is_default: true }
+    let listed: Vec<oca.settings.Row> = rows([e])
+    assert listed.len() == 2u64
+    assert listed[0u64].name == "external-mic-volume" && listed[0u64].value == "51%" && listed[0u64].group == "volume"
+    assert listed[1u64].name == "external-mic-mute" && listed[1u64].value == "on"
+}

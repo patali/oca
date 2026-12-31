@@ -1,0 +1,757 @@
+/// The window: every control of the sound card in one place.
+///
+/// The window keeps the device's control interface open while it runs and looks at it a few
+/// times a second, so changes made elsewhere (the buttons on the device, the command line,
+/// the Windows volume mixer) show up here too.
+///
+/// This file holds what the window knows and what it does. How it looks is in `gui_kit.blood`
+/// (colours and controls) and `gui_pages.blood` (the pages).
+namespace oca.gui
+
+priv const TICK_NS: u64 = 300_000_000u64
+/// How many ticks after the window last talked to the device it reads it once more.
+priv const RECHECK_TICKS: u64 = 4u64
+/// How many ticks after the last thing done or drawn in the window its unused memory is
+/// handed back to Windows. Short, because it costs next to nothing: what is needed again
+/// comes back as it is touched.
+priv const QUIET_TICKS: u64 = 10u64
+
+pub enum Msg {
+    Tab { index: u64 },
+    Output { index: u64 },
+    /// Turns an on/off setting the other way.
+    Flip { name: str },
+    /// An effect level moved. `value` is the device's own number for it.
+    Slide { name: str, value: f32 },
+    /// One of several named choices was picked.
+    Pick { name: str, text: str },
+    /// A Windows volume slider moved. `value` is 0.0 to 1.0.
+    Volume { name: str, value: f32 },
+    /// A monitoring level moved. `value` is the device's 0 to 10.
+    Monitor { name: str, value: f32 },
+    /// Opens the list of choices with this name, or closes it when it is open.
+    Menu { name: str },
+    /// A sample rate and bit depth was picked for a Windows endpoint.
+    Format { name: str, text: str },
+    Apply { kind: str, name: str },
+    /// The text typed into the name box of a kind of preset.
+    Name { kind: str, text: str },
+    /// The text typed into the search box of a kind of preset.
+    Search { kind: str, text: str },
+    Save { kind: str },
+    Delete { kind: str, name: str },
+    Rename { kind: str, name: str },
+    Import,
+    AskReset,
+    CancelReset,
+    Reset,
+    Resized { w: f32, h: f32 },
+}
+
+/// The formats a Windows endpoint offers.
+pub struct Offer {
+    /// The endpoint's identifier.
+    id: str,
+    formats: Vec<oca.audio.Format>,
+}
+
+pub struct App {
+    tab: u64,
+    connected: bool,
+    /// The last thing worth telling the user.
+    status: str,
+    /// Whether `status` reports something that went wrong.
+    failed: bool,
+    link: oca.device.Link,
+    state: oca.settings.State,
+    /// The active output's effect values by name.
+    current: Vec<oca.settings.Item>,
+    endpoints: Vec<oca.audio.Endpoint>,
+    offers: Vec<Offer>,
+    firmware: str,
+    model: str,
+    root: str,
+    presets: Vec<oca.store.Preset>,
+    /// Parallel to `presets`: whether the device is set to that preset now.
+    in_use: Vec<bool>,
+    /// What is typed into the name box of each kind of preset, in the order of `kinds()`.
+    names: Vec<str>,
+    /// What is typed into the search box of each kind of preset.
+    searches: Vec<str>,
+    /// The list of choices that is open, or nothing.
+    menu: str,
+    confirm_reset: bool,
+    ticks: u64,
+    /// The tick at which to read the device once more, or 0. Reports that arrive while the
+    /// window is itself talking to the device are lost, so a change made elsewhere at that
+    /// moment would go unseen; one more reading shortly after things go quiet catches it.
+    recheck: u64,
+    /// The tick at which to hand unused memory back to Windows, or 0.
+    trim_at: u64,
+    /// The window's size in points.
+    width: f32,
+    height: f32,
+}
+
+priv fn App.new(root: str) -> App {
+    let blank: Vec<str> = []
+    for _ in move oca.presets.kinds() {
+        blank.push("")
+    }
+    App {
+        tab: 0u64,
+        connected: false,
+        status: "",
+        failed: false,
+        link: oca.device.Link.none(),
+        state: oca.settings.State.empty(),
+        current: [],
+        endpoints: [],
+        offers: [],
+        firmware: "",
+        model: "Sound Blaster G8",
+        root: root.clone(),
+        presets: [],
+        in_use: [],
+        names: blank.clone(),
+        searches: blank,
+        menu: "",
+        confirm_reset: false,
+        ticks: 0u64,
+        recheck: 0u64,
+        // Starting up touches a lot of memory that is never needed again.
+        trim_at: QUIET_TICKS,
+        width: START_W,
+        height: START_H,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Reading values out of the state
+
+/// The position of a kind of preset in `kinds()`.
+pub fn kind_at(kind: str) -> u64 {
+    let all: Vec<str> = oca.presets.kinds()
+    for i in 0..all.len() {
+        if all[i] == kind {
+            return i
+        }
+    }
+    0u64
+}
+
+priv fn param_at(app: App, name: str) -> Option<u64> {
+    for i in 0..app.state.params.len() {
+        if app.state.params[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn mixer_at(app: App, name: str) -> Option<u64> {
+    for i in 0..app.state.mixer.len() {
+        if app.state.mixer[i].name == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn endpoint_at(app: App, name: str, what: str) -> Option<u64> {
+    for i in 0..app.endpoints.len() {
+        if oca.volume.setting(app.endpoints[i].name, what) == name {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Whether an on/off setting is on, whichever part of the device it belongs to.
+priv fn is_on(app: App, name: str) -> bool {
+    let which: Option<oca.proto.Switch> = oca.proto.switch_named(name)
+    if which is .Some(s) {
+        let on: Option<bool> = app.state.switches.is_on(s)
+        return on is .Some(true)
+    }
+    let effect: Option<u64> = param_at(app, name)
+    if effect is .Some(i) {
+        return app.state.values[i] >= 0.5f32
+    }
+    let feature: Option<oca.proto.Feature> = oca.proto.feature_named(name)
+    if feature is .Some(f) {
+        return oca.proto.has_bit(app.state.features.on, f.bit)
+    }
+    let endpoint: Option<u64> = endpoint_at(app, name, "mute")
+    if endpoint is .Some(i) {
+        return app.endpoints[i].muted
+    }
+    if name.ends_with("-mute") {
+        let control: Option<u64> = mixer_at(app, name[0u64..name.len() - 5u64])
+        if control is .Some(i) {
+            return app.state.mixer[i].muted
+        }
+    }
+    false
+}
+
+priv fn has_feature(app: App, name: str) -> bool {
+    let feature: Option<oca.proto.Feature> = oca.proto.feature_named(name)
+    if feature is .Some(f) {
+        return oca.proto.has_bit(app.state.features.supported, f.bit)
+    }
+    false
+}
+
+/// The value of an effect setting, or `fallback` when the device has no such setting.
+priv fn value_of(app: App, name: str, fallback: f32) -> f32 {
+    let at: Option<u64> = param_at(app, name)
+    match at {
+        .Some(i) => app.state.values[i],
+        .None => fallback,
+    }
+}
+
+/// The value of an effect setting in words, as the command line shows it.
+priv fn shown(app: App, name: str) -> str {
+    let at: Option<u64> = param_at(app, name)
+    match at {
+        .Some(i) => oca.proto.format_value(app.state.params[i], app.state.values[i]),
+        .None => "",
+    }
+}
+
+/// The formats the endpoint with this identifier offers.
+priv fn offered(app: App, id: str) -> Vec<oca.audio.Format> {
+    for o in app.offers {
+        if o.id == id {
+            return o.formats.clone()
+        }
+    }
+    []
+}
+
+/// Whether `name` holds `search`, whatever the capitals. An empty search matches everything.
+pub fn matches_search(name: str, search: str) -> bool {
+    let wanted: str = std.text.lower(std.text.trim(search))
+    wanted.is_empty() || std.text.lower(name).contains(wanted)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Talking to the device
+
+priv fn load_presets(mut app: App) needs { std.sys.Fs } {
+    app.presets.clear()
+    for kind in move oca.presets.kinds() {
+        let found: Vec<oca.store.Preset> = oca.presets.all(app.root, kind) catch { std.sys.IoError { .. } => [] }
+        for p in move found {
+            app.presets.push(p)
+        }
+    }
+    mark(mut app)
+}
+
+/// Works out which presets the device is set to now.
+priv fn mark(mut app: App) {
+    app.in_use.clear()
+    for p in app.presets {
+        let wanted: Vec<oca.settings.Item> = p.for_output(app.state.output)
+        app.in_use.push(app.connected && oca.presets.matches(wanted.view_of(), app.current.view_of()))
+    }
+}
+
+priv fn refresh(mut app: App) needs { oca.hid.HidSys } fails { oca.hid.HidError, oca.device.NoReply, oca.device.Refused } {
+    app.state = oca.settings.read_state(mut app.link)?
+    app.current.clear()
+    for i in 0..app.state.params.len() {
+        app.current.push(oca.settings.Item { name: app.state.params[i].name.clone(), number: app.state.values[i] })
+    }
+    mark(mut app)
+}
+
+/// Reads the Windows side: the endpoints with their volumes, and the formats each offers.
+priv fn load_endpoints(mut app: App) needs { std.Unsafe, oca.audio.AudioSys } {
+    app.endpoints = oca.volume.endpoints()
+    app.offers.clear()
+    for e in app.endpoints {
+        let quality: Option<oca.audio.Quality> = try { .Some(oca.audio.quality(e.id)?) } catch { oca.audio.AudioError { .. } => .None }
+        if quality is .Some(q) {
+            app.offers.push(Offer { id: e.id.clone(), formats: q.choices.clone() })
+        }
+    }
+}
+
+priv fn connect(mut app: App) needs { oca.hid.HidSys, std.Unsafe, oca.audio.AudioSys } {
+    let opened: Option<oca.device.Link> = try { .Some(oca.device.connect()?) } catch {
+        oca.device.NoDevice { .. } | oca.hid.HidError { .. } => .None,
+    }
+    let .Some(link) = move opened else {
+        app.connected = false
+        return
+    }
+    app.link = link
+    app.connected = true
+    let ready: bool = try {
+        app.firmware = oca.device.firmware(mut app.link)?
+        refresh(mut app)?
+        true
+    } catch {
+        oca.hid.HidError { .. } | oca.device.NoReply { .. } | oca.device.Refused { .. } => false,
+    }
+    if !ready {
+        oca.device.close(app.link)
+        app.connected = false
+        return
+    }
+    load_endpoints(mut app)
+    say(mut app, "Connected")
+}
+
+priv fn say(mut app: App, text: str) {
+    app.status = text.clone()
+    app.failed = false
+}
+
+priv fn same_volumes(a: [oca.audio.Endpoint], b: [oca.audio.Endpoint]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i].id != b[i].id || a[i].muted != b[i].muted || std.f32.abs(a[i].volume - b[i].volume) > 0.001f32 || a[i].format != b[i].format {
+            return false
+        }
+    }
+    true
+}
+
+/// What the window does a few times a second whether or not anything is done in it: looks for
+/// changes made elsewhere, and hands back memory once it has gone quiet. Returns whether the
+/// window needs drawing again.
+priv fn tick(mut app: App) -> bool needs { oca.hid.HidSys, std.Unsafe, oca.audio.AudioSys, std.sys.Fs, oca.mem.MemSys } {
+    app.ticks += 1u64
+    let changed: bool = watch(mut app)
+    if changed && app.trim_at == 0u64 {
+        // Drawing again brings memory back in.
+        app.trim_at = app.ticks + QUIET_TICKS
+    }
+    if app.trim_at != 0u64 && app.ticks >= app.trim_at {
+        app.trim_at = 0u64
+        let _ = oca.mem.trim()
+    }
+    changed
+}
+
+/// Looks for changes made elsewhere. Returns whether the window needs drawing again.
+priv fn watch(mut app: App) -> bool needs { oca.hid.HidSys, std.Unsafe, oca.audio.AudioSys, std.sys.Fs } {
+    if !app.connected {
+        if app.ticks % 6u64 != 0u64 {
+            return false
+        }
+        connect(mut app)
+        return app.connected
+    }
+    let changed: bool = false
+    let heard: Result<bool, oca.hid.HidError> = try oca.device.heard(mut app.link)
+    match heard {
+        .Ok(true) => {
+            let before: oca.proto.Output = app.state.output
+            let read: bool = try {
+                refresh(mut app)?
+                if app.state.output != before {
+                    // The output was switched on the device itself: hand over what waited for it.
+                    let done: oca.settings.Applied = oca.settings.Applied { changed: 0u64, skipped: [] }
+                    oca.presets.settle(mut app.link, app.root, mut done)?
+                    if done.changed > 0u64 {
+                        refresh(mut app)?
+                    }
+                }
+                true
+            } catch {
+                oca.hid.HidError { .. } | oca.device.NoReply { .. } | oca.device.Refused { .. } | std.sys.IoError { .. } => false,
+            }
+            changed = read
+            app.recheck = app.ticks + RECHECK_TICKS
+        },
+        .Ok(false) => {
+            if app.recheck != 0u64 && app.ticks >= app.recheck {
+                app.recheck = 0u64
+                changed = try {
+                    refresh(mut app)?
+                    true
+                } catch {
+                    oca.hid.HidError { .. } | oca.device.NoReply { .. } | oca.device.Refused { .. } => false,
+                }
+            }
+        },
+        .Err(_) => {
+            oca.device.close(app.link)
+            app.connected = false
+            app.status = "The sound card was disconnected"
+            app.failed = true
+            mark(mut app)
+            return true
+        },
+    }
+    if app.ticks % 3u64 == 0u64 {
+        let now: Vec<oca.audio.Endpoint> = oca.volume.endpoints()
+        if !same_volumes(now.view_of(), app.endpoints.view_of()) {
+            app.endpoints = now
+            changed = true
+        }
+    }
+    changed
+}
+
+priv fn act(mut app: App, move msg: Msg) needs { oca.hid.HidSys, std.Unsafe, oca.audio.AudioSys, std.sys.Fs, std.sys.Env } fails { oca.hid.HidError, oca.audio.AudioError, oca.device.NoDevice, oca.device.NoReply, oca.device.Refused, oca.settings.Unknown, oca.proto.BadValue, oca.store.Missing, oca.store.BadFile, std.sys.IoError } {
+    // An open list of choices closes on whatever is done next, except typing and resizing.
+    let keep_menu: bool = msg is .Menu { .. } || msg is .Resized { .. }
+    let open: str = app.menu.clone()
+    if !keep_menu {
+        app.menu = ""
+    }
+    match move msg {
+        .Tab { index } => {
+            app.tab = index
+            app.confirm_reset = false
+        },
+        .Resized { w, h } => {
+            app.width = w
+            app.height = h
+        },
+        .Menu { name } => {
+            app.menu = if open == name { "" } else { name }
+        },
+        .Name { kind, text } => {
+            app.names[kind_at(kind)] = text
+        },
+        .Search { kind, text } => {
+            app.searches[kind_at(kind)] = text
+        },
+        .AskReset => {
+            app.confirm_reset = true
+        },
+        .CancelReset => {
+            app.confirm_reset = false
+        },
+        .Output { index } => {
+            let target: oca.proto.Output = if index == 0u64 { .Speakers } else { .Headphones }
+            let _active: oca.proto.Output = oca.device.select_output(mut app.link, target)?
+            let done: oca.settings.Applied = oca.settings.Applied { changed: 0u64, skipped: [] }
+            oca.presets.settle(mut app.link, app.root, mut done)?
+            refresh(mut app)?
+            say(mut app, if done.changed > 0u64 { "Switched to ${oca.proto.output_name(target)}, and wrote ${done.changed} settings that were waiting for them" } else { "Switched to ${oca.proto.output_name(target)}" })
+        },
+        .Flip { name } => {
+            let text: str = if is_on(app, name) { "off" } else { "on" }
+            let volume: Option<str> = oca.volume.write(name, text)?
+            if volume is .Some(_) {
+                app.endpoints = oca.volume.endpoints()
+            } else {
+                let now: str = oca.settings.write(mut app.link, name, text)?
+                refresh(mut app)?
+                say(mut app, "${setting_label(name)} is $now")
+            }
+        },
+        .Slide { name, value } => {
+            let at: Option<u64> = param_at(app, name)
+            if at is .Some(i) {
+                let reported: f32 = oca.device.write_param(mut app.link, app.state.params[i], value)?
+                app.state.values[i] = reported
+                app.current[i].number = reported
+                mark(mut app)
+            }
+        },
+        .Pick { name, text } => {
+            let now: str = oca.settings.write(mut app.link, name, text)?
+            refresh(mut app)?
+            say(mut app, "${setting_label(name)} is ${std.text.replace(now, "-", " ")}")
+        },
+        .Volume { name, value } => {
+            let at: Option<u64> = endpoint_at(app, name, "volume")
+            if at is .Some(i) {
+                oca.audio.set_volume(app.endpoints[i].id, value)?
+                app.endpoints[i].volume = value
+            }
+        },
+        .Monitor { name, value } => {
+            let _now: str = oca.settings.write(mut app.link, "$name-level", "${(value + 0.5f32).to_u64()}")?
+            refresh(mut app)?
+        },
+        .Format { name, text } => {
+            let now: Option<str> = oca.volume.write(name, text)?
+            app.endpoints = oca.volume.endpoints()
+            if now is .Some(format) {
+                say(mut app, "${setting_label(name)} is $format")
+            }
+        },
+        .Apply { kind, name } => {
+            let preset: oca.store.Preset = oca.presets.find(app.root, kind, name)?
+            let done: oca.settings.Applied = oca.settings.Applied { changed: 0u64, skipped: [] }
+            let waiting: Option<oca.proto.Output> = oca.presets.apply(mut app.link, app.root, preset, false, mut done)?
+            refresh(mut app)?
+            let told: str = "${setting_label(oca.presets.title(kind))} '$name' applied"
+            if waiting is .Some(o) {
+                told.push("; the ${oca.proto.output_name(o)} get their part when you switch to them")
+            }
+            say(mut app, told)
+        },
+        .Save { kind } => {
+            let name: str = std.text.trim(app.names[kind_at(kind)])
+            if oca.store.slug(name).is_empty() {
+                fail oca.proto.BadValue { text: name, want: "a name with letters or digits, typed into the name box" }
+            }
+            // A profile is the whole device, so it holds both outputs; reading the other one
+            // takes a brief switch, during which playback is muted.
+            let both: bool = kind == "profile"
+            let hushed: str = if both { oca.volume.hush() } else { "" }
+            defer oca.volume.unhush(hushed)
+            let preset: oca.store.Preset = oca.presets.snapshot(mut app.link, kind, name, both)?
+            oca.store.save(app.root, preset)?
+            app.names[kind_at(kind)] = ""
+            load_presets(mut app)
+            say(mut app, "Saved '$name'")
+        },
+        .Delete { kind, name } => {
+            oca.store.delete(app.root, kind, name)?
+            load_presets(mut app)
+            say(mut app, "Deleted '$name'")
+        },
+        .Rename { kind, name } => {
+            let to: str = std.text.trim(app.names[kind_at(kind)])
+            if oca.store.slug(to).is_empty() {
+                fail oca.proto.BadValue { text: to, want: "the new name, typed into the name box" }
+            }
+            oca.store.rename(app.root, kind, name, to)?
+            app.names[kind_at(kind)] = ""
+            load_presets(mut app)
+            say(mut app, "'$name' is now '$to'")
+        },
+        .Import => {
+            let folders: Vec<str> = oca.creative.default_folders()
+            let sum: oca.creative.Summary = oca.creative.import_from(folders.view_of(), app.root, false)?
+            load_presets(mut app)
+            say(mut app, if sum.saved + sum.kept == 0u64 { "Found no Creative App presets on this computer" } else { "Imported ${sum.saved} presets; ${sum.kept} were already there" })
+        },
+        .Reset => {
+            app.confirm_reset = false
+            oca.device.factory_reset(mut app.link)?
+            oca.hid.sleep_ms(500u32)
+            refresh(mut app)?
+            say(mut app, "The sound card is back to its factory settings")
+        },
+    }
+}
+
+priv fn handle(mut app: App, move msg: Msg) needs { oca.hid.HidSys, std.Unsafe, oca.audio.AudioSys, std.sys.Fs, std.sys.Env } {
+    let problem: str = try {
+        act(mut app, move msg)?
+        ""
+    } catch {
+        oca.hid.HidError { op, code } => "The sound card stopped answering ($op, code $code)",
+        oca.device.NoDevice { .. } => "No Sound Blaster G8 found",
+        oca.device.NoReply { what } => "The device did not answer for '$what'",
+        oca.device.Refused { what, status } => "The device refused '$what': ${oca.proto.status_text(status)}",
+        oca.settings.Unknown { name } => "This device has no setting '$name'",
+        oca.proto.BadValue { text, want } => "'$text' is not valid here; expected $want",
+        oca.audio.AudioError { op, code } => "Windows audio call $op failed with code $code",
+        oca.store.Missing { name, .. } => "There is no preset named '$name'",
+        oca.store.BadFile { path } => "$path is not a preset file",
+        std.sys.IoError { .. } => "A preset file could not be read or written",
+    }
+    if !problem.is_empty() {
+        app.status = problem
+        app.failed = true
+    }
+    if app.connected {
+        app.recheck = app.ticks + RECHECK_TICKS
+    }
+    // Hand memory back once the window has gone quiet again.
+    app.trim_at = app.ticks + QUIET_TICKS
+}
+
+// ---------------------------------------------------------------------------------------------
+// Words
+
+/// `31hz` becomes `31 Hz`, `1khz` becomes `1 kHz`.
+pub fn band_label(band: str) -> str {
+    if band.ends_with("khz") {
+        return "${band[0u64..band.len() - 3u64]} kHz"
+    }
+    if band.ends_with("hz") {
+        return "${band[0u64..band.len() - 2u64]} Hz"
+    }
+    band.clone()
+}
+
+/// A band as it is written under its slider, where there is little room: `31`, `1k`, `16k`.
+pub fn band_short(band: str) -> str {
+    if band.ends_with("khz") {
+        return "${band[0u64..band.len() - 3u64]}k"
+    }
+    if band.ends_with("hz") {
+        return band[0u64..band.len() - 2u64].clone()
+    }
+    band.clone()
+}
+
+/// What a digital filter is called in the window.
+pub fn filter_label(id: u16) -> str {
+    match oca.proto.filter_name(id) {
+        "fast-minimum-phase" => "Fast roll-off, minimum phase",
+        "slow-minimum-phase" => "Slow roll-off, minimum phase",
+        "non-oversampling" => "Non-oversampling",
+        "fast-linear-phase" => "Fast roll-off, linear phase",
+        "slow-linear-phase" => "Slow roll-off, linear phase",
+        "super-slow" => "Super slow roll-off",
+        other => other,
+    }
+}
+
+/// What a device option is called in the window.
+pub fn feature_label(name: str) -> str {
+    match name {
+        "speaker-virtualization" => "Speaker virtualization",
+        "spdif-direct" => "SPDIF direct",
+        "indicator-leds-off" => "Indicator lights off",
+        "auto-standby" => "Auto standby",
+        "usb-audio-2" => "USB Audio 2.0",
+        "volume-sync" => "Volume knob follows Windows",
+        _ => setting_label(name),
+    }
+}
+
+/// A setting's name as a person would say it: `mic-noise-reduction` gives `Mic noise reduction`.
+pub fn setting_label(name: str) -> str {
+    if name.is_empty() {
+        return ""
+    }
+    let words: str = std.text.replace(name, "-", " ")
+    let out: str = std.text.upper(words[0u64..1u64])
+    out.push(words[1u64..words.len()])
+    out
+}
+
+/// `text` as a sentence: first letter capital, full stop at the end.
+pub fn sentence(text: str) -> str {
+    if text.is_empty() {
+        return ""
+    }
+    let out: str = std.text.upper(text[0u64..1u64])
+    out.push(text[1u64..text.len()])
+    if !out.ends_with(".") {
+        out.push(".")
+    }
+    out
+}
+
+/// What a monitored input is called in the window.
+pub fn monitor_label(name: str) -> str {
+    match name {
+        "mic-monitor" => "Microphone",
+        "line-in-monitor" => "Line In",
+        "spdif-in-monitor" => "SPDIF In",
+        _ => setting_label(name),
+    }
+}
+
+/// The number of the tab with this name, or of the first tab.
+pub fn tab_named(name: str) -> u64 {
+    match name {
+        "equalizer" | "eq" => 1u64,
+        "microphone" | "mic" => 2u64,
+        "mixer" | "volume" => 3u64,
+        "device" => 4u64,
+        "profiles" | "profile" => 5u64,
+        _ => 0u64,
+    }
+}
+
+/// Opens the window on tab `tab` and runs until it is closed. Returns 0.
+/// `software` has the processor draw the window instead of the graphics card: less memory, more
+/// processor time while the window is being used.
+pub fn run(tab: u64, software: bool) -> u8 needs { ui.WindowHost, oca.hid.HidSys, std.Unsafe, oca.audio.AudioSys, std.sys.Fs, std.sys.Env, oca.mem.MemSys } {
+    if software {
+        let _ = oca.mem.draw_in_software()
+    }
+    let app: App = App.new(oca.store.root())
+    app.tab = tab
+    load_presets(mut app)
+    connect(mut app)
+    let r: ui.app.Runner<ui.app.Main, Msg> = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+    // Come back from waiting for input often enough to notice changes made elsewhere.
+    r.set_idle_wait_ms(TICK_NS / 1_000_000u64)
+    let last: u64 = std.perf.now_ns()
+    while r.next(
+        mut app,
+        |_s, mut sh| {
+            sh.window_with(ui.app.MAIN, "oca - Sound Blaster G8", ui.app.WindowSpec { kind: .Standard { initial_size: ui.Size { w: START_W, h: START_H }, min: .Some(ui.Size { w: MIN_W, h: MIN_H }) } })
+            sh.on_change(|info| Msg.Resized { w: info.w, h: info.h })
+        },
+        |_id, s, mut v| { draw(s, mut v) },
+        |mut s, move msg, mut _cmds| { handle(mut s, move msg) },
+    ) {
+        if std.perf.now_ns() - last >= TICK_NS {
+            last = std.perf.now_ns()
+            if tick(mut app) {
+                r.invalidate(ui.app.MAIN)
+            }
+        }
+    }
+    if app.connected {
+        oca.device.close(app.link)
+    }
+    0u8
+}
+
+test "finds tabs by name" {
+    assert tab_named("equalizer") == 1u64 && tab_named("eq") == 1u64
+    assert tab_named("profiles") == 5u64
+    assert tab_named("sound") == 0u64 && tab_named("anything") == 0u64
+}
+
+test "writes option descriptions as sentences" {
+    assert sentence("turn off the lights") == "Turn off the lights."
+    assert sentence("Done.") == "Done."
+    assert sentence("") == ""
+}
+
+test "names filters, options and settings for the window" {
+    assert filter_label(1u16) == "Fast roll-off, minimum phase"
+    assert filter_label(3u16) == "Non-oversampling"
+    assert feature_label("usb-audio-2") == "USB Audio 2.0"
+    assert feature_label("something-new") == "Something new"
+    assert setting_label("mic-noise-reduction") == "Mic noise reduction"
+    assert setting_label("") == ""
+    assert monitor_label("line-in-monitor") == "Line In"
+}
+
+test "labels equalizer bands" {
+    assert band_label("31hz") == "31 Hz"
+    assert band_label("16khz") == "16 kHz"
+    assert band_label("preamp") == "preamp"
+    assert band_short("31hz") == "31" && band_short("16khz") == "16k" && band_short("preamp") == "preamp"
+}
+
+test "searches preset names whatever the capitals" {
+    assert matches_search("Baldur's Gate 3", "gate")
+    assert matches_search("Baldur's Gate 3", "  BALDUR ")
+    assert matches_search("Rock", "")
+    assert !matches_search("Rock", "jazz")
+}
+
+test "knows where each kind of preset keeps its text boxes" {
+    assert kind_at("eq") == 0u64
+    assert kind_at("profile") == 4u64
+    assert kind_at("nothing") == 0u64
+}
+
+test "tells when two volume readings agree" {
+    let a: oca.audio.Endpoint = oca.audio.Endpoint { id: "x", name: "Speakers", recording: false, volume: 0.4f32, decibels: -13.5f32, muted: false, is_default: true }
+    let b: oca.audio.Endpoint = oca.audio.Endpoint { id: "x", name: "Speakers", recording: false, volume: 0.45f32, decibels: -12.0f32, muted: false, is_default: true }
+    let c: oca.audio.Endpoint = oca.audio.Endpoint { id: "x", name: "Speakers", recording: false, volume: 0.4f32, decibels: -13.5f32, muted: false, is_default: true, format: oca.audio.Format { rate: 48000u32, bits: 24u16, channels: 2u16 } }
+    assert same_volumes([a.clone()], [a.clone()])
+    assert !same_volumes([a.clone()], [b])
+    assert !same_volumes([a.clone()], [c])
+    assert !same_volumes([a], [])
+}

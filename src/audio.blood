@@ -1,0 +1,601 @@
+/// The sound card's Windows controls: for each playback or recording endpoint, the level and
+/// mute the Windows volume mixer shows, and the sample rate and bit depth Windows runs it at.
+///
+/// Windows offers these only through COM. A COM object is a pointer to a pointer to a table of
+/// functions, so every method call here reads the function's address from that table and calls
+/// it with the object as first argument.
+namespace oca.audio
+
+priv const CLSCTX_ALL: u32 = 23u32
+priv const COINIT_APARTMENT: u32 = 2u32
+priv const DEVICE_STATE_ACTIVE: u32 = 1u32
+priv const STGM_READ: u32 = 0u32
+priv const VT_LPWSTR: u64 = 31u64
+/// `RPC_E_CHANGED_MODE`: COM is already running on this thread in another mode, which is fine.
+priv const CHANGED_MODE: i32 = -2147417850i32
+priv const FLOW_RENDER: u32 = 0u32
+priv const FLOW_CAPTURE: u32 = 1u32
+priv const ROLE_CONSOLE: u32 = 0u32
+priv const VT_BLOB: u64 = 65u64
+/// Asking whether a format would work when one program has the endpoint to itself, which is
+/// the question of what the hardware accepts.
+priv const SHARE_EXCLUSIVE: u32 = 1u32
+priv const WAVE_PCM: u16 = 1u16
+priv const WAVE_FLOAT: u16 = 3u16
+priv const WAVE_EXTENSIBLE: u16 = 0xfffeu16
+/// `AUDCLNT_E_UNSUPPORTED_FORMAT`.
+priv const UNSUPPORTED_FORMAT: i32 = -2004287480i32
+/// The sample rates and bit depths Windows offers for sound cards.
+priv fn rates() -> Vec<u32> {
+    [44100u32, 48000u32, 88200u32, 96000u32, 176400u32, 192000u32, 352800u32, 384000u32]
+}
+
+priv fn depths() -> Vec<u16> {
+    [16u16, 24u16, 32u16]
+}
+
+priv const CLSID_ENUMERATOR: str = "BCDE0395-E52F-467C-8E3D-C4579291692E"
+priv const IID_ENUMERATOR: str = "A95664D2-9614-4F35-A746-DE8DB63617E6"
+priv const IID_ENDPOINT_VOLUME: str = "5CDF2C82-841E-4546-9722-0CF74078229A"
+/// Property sets: the endpoint's own values, and those of the device it belongs to.
+priv const FMTID_DEVICE: str = "A45C254E-DF1C-4EFD-8020-67D146A850E0"
+priv const FMTID_INTERFACE: str = "026E516E-B814-414B-83CD-856D6FEF4822"
+priv const PID_DESCRIPTION: u32 = 2u32
+priv const PID_INTERFACE_NAME: u32 = 2u32
+/// The format Windows runs an endpoint at (`PKEY_AudioEngine_DeviceFormat`).
+priv const FMTID_AUDIO_ENGINE: str = "F19F064D-082C-4E27-BC73-6882A1BB8E4C"
+priv const PID_DEVICE_FORMAT: u32 = 0u32
+priv const IID_AUDIO_CLIENT: str = "1CB9AD4C-DBFA-4C32-B178-C2F568A703B2"
+/// The object behind the "Default Format" box of the Windows sound settings. Windows has no
+/// documented way to change an endpoint's format; this is the one its own settings use.
+priv const CLSID_POLICY_CONFIG: str = "870AF99C-171D-4F9E-AF0D-E63DF40C2BC9"
+priv const IID_POLICY_CONFIG: str = "F8679F50-850A-41CF-9C72-430F290290C8"
+priv const SUBTYPE_PCM: str = "00000001-0000-0010-8000-00AA00389B71"
+priv const SUBTYPE_FLOAT: str = "00000003-0000-0010-8000-00AA00389B71"
+
+// Positions in the function tables. The first three of every table are IUnknown's.
+priv const SLOT_RELEASE: u64 = 2u64
+priv const ENUMERATOR_ENUM_ENDPOINTS: u64 = 3u64
+priv const ENUMERATOR_DEFAULT_ENDPOINT: u64 = 4u64
+priv const ENUMERATOR_GET_DEVICE: u64 = 5u64
+priv const COLLECTION_COUNT: u64 = 3u64
+priv const COLLECTION_ITEM: u64 = 4u64
+priv const DEVICE_ACTIVATE: u64 = 3u64
+priv const DEVICE_OPEN_STORE: u64 = 4u64
+priv const DEVICE_GET_ID: u64 = 5u64
+priv const STORE_GET_VALUE: u64 = 5u64
+priv const VOLUME_SET_SCALAR: u64 = 7u64
+priv const VOLUME_GET_DECIBELS: u64 = 8u64
+priv const VOLUME_GET_SCALAR: u64 = 9u64
+priv const VOLUME_SET_MUTE: u64 = 14u64
+priv const VOLUME_GET_MUTE: u64 = 15u64
+priv const CLIENT_IS_FORMAT_SUPPORTED: u64 = 7u64
+priv const POLICY_SET_DEVICE_FORMAT: u64 = 6u64
+
+pub extern service AudioSys {
+    @target(os: "windows")
+    priv fn co_initialize(reserved: u64, mode: u32) -> i32 = "CoInitializeEx";
+    @target(os: "windows")
+    priv fn co_create(@ptr class_id: [u8], outer: u64, context: u32, @ptr interface_id: [u8], mut object: u64) -> i32 = "CoCreateInstance";
+    @target(os: "windows")
+    priv fn co_free(memory: u64) = "CoTaskMemFree";
+    @target(os: "windows")
+    priv fn variant_clear(@ptr mut variant: [u64]) -> i32 = "PropVariantClear";
+
+    @indirect priv fn release(fp: u64, this: u64) -> u32;
+    @indirect priv fn enum_endpoints(fp: u64, this: u64, flow: u32, states: u32, mut collection: u64) -> i32;
+    @indirect priv fn default_endpoint(fp: u64, this: u64, flow: u32, role: u32, mut device: u64) -> i32;
+    @indirect priv fn get_device(fp: u64, this: u64, @ptr id: [u16], mut device: u64) -> i32;
+    @indirect priv fn count(fp: u64, this: u64, mut n: u32) -> i32;
+    @indirect priv fn item(fp: u64, this: u64, index: u32, mut device: u64) -> i32;
+    @indirect priv fn activate(fp: u64, this: u64, @ptr interface_id: [u8], context: u32, params: u64, mut object: u64) -> i32;
+    @indirect priv fn open_store(fp: u64, this: u64, access: u32, mut store: u64) -> i32;
+    @indirect priv fn get_id(fp: u64, this: u64, mut text: u64) -> i32;
+    @indirect priv fn get_value(fp: u64, this: u64, @ptr key: [u8], @ptr mut variant: [u64]) -> i32;
+    @indirect priv fn get_level(fp: u64, this: u64, mut level: f32) -> i32;
+    @indirect priv fn set_level(fp: u64, this: u64, level: f32, context: u64) -> i32;
+    @indirect priv fn get_flag(fp: u64, this: u64, mut flag: i32) -> i32;
+    @indirect priv fn set_flag(fp: u64, this: u64, flag: i32, context: u64) -> i32;
+    @indirect priv fn format_supported(fp: u64, this: u64, share: u32, @ptr format: [u8], closest: u64) -> i32;
+    @indirect priv fn set_device_format(fp: u64, this: u64, @ptr id: [u16], @ptr endpoint_format: [u8], @ptr mix_format: [u8]) -> i32;
+}
+
+/// How an endpoint carries sound.
+@derive(Copy, Eq)
+pub struct Format {
+    /// Samples a second, for example 48000.
+    rate: u32 = 0u32,
+    /// Bits a sample: 16, 24 or 32.
+    bits: u16 = 0u16,
+    channels: u16 = 0u16,
+}
+
+/// A sound format the way Windows writes it down (`WAVEFORMATEXTENSIBLE`).
+@derive(Copy, Eq)
+pub struct Wave {
+    channels: u16,
+    rate: u32,
+    /// Bits each sample takes up.
+    container: u16,
+    /// Bits of each sample that carry sound.
+    valid: u16,
+    /// Which speaker each channel is.
+    mask: u32,
+    float: bool,
+}
+
+/// The format an endpoint runs at and the ones it could.
+pub struct Quality {
+    current: Format,
+    choices: Vec<Format>,
+}
+
+/// A Windows audio call failed. `code` is the `HRESULT`.
+pub struct AudioError {
+    op: str,
+    code: i32,
+}
+
+/// One playback or recording endpoint of the sound card.
+pub struct Endpoint {
+    /// Windows' identifier for the endpoint.
+    id: str,
+    /// What Windows calls it, for example `Speakers` or `External Mic`.
+    name: str,
+    recording: bool,
+    /// 0.0 to 1.0, the position of the Windows volume slider.
+    volume: f32,
+    decibels: f32,
+    muted: bool,
+    /// Whether Windows uses it when a program does not choose an endpoint itself.
+    is_default: bool,
+    /// The sample rate and bit depth Windows runs it at. All zero when Windows does not say.
+    format: Format = Format {},
+}
+
+priv fn u16_at(b: [u8], at: u64) -> u16 {
+    b[at].to_u16() | (b[at + 1u64].to_u16() << 8u16)
+}
+
+priv fn u32_at(b: [u8], at: u64) -> u32 {
+    b[at].to_u32() | (b[at + 1u64].to_u32() << 8u32) | (b[at + 2u64].to_u32() << 16u32) | (b[at + 3u64].to_u32() << 24u32)
+}
+
+/// The usual speakers for a number of channels, for formats that do not name theirs.
+priv fn usual_mask(channels: u16) -> u32 {
+    match channels {
+        1u16 => 0x4u32,
+        2u16 => 0x3u32,
+        4u16 => 0x33u32,
+        6u16 => 0x3fu32,
+        8u16 => 0x63fu32,
+        _ => 0u32,
+    }
+}
+
+/// Reads a `WAVEFORMATEX` or `WAVEFORMATEXTENSIBLE`. `None` when `b` is too short to be one.
+pub fn parse_wave(b: [u8]) -> Option<Wave> {
+    if b.len() < 16u64 {
+        return .None
+    }
+    let tag: u16 = u16_at(b, 0u64)
+    let channels: u16 = u16_at(b, 2u64)
+    let rate: u32 = u32_at(b, 4u64)
+    let container: u16 = u16_at(b, 14u64)
+    if tag == WAVE_EXTENSIBLE && b.len() >= 40u64 {
+        let valid: u16 = u16_at(b, 18u64)
+        // The sub-format GUIDs differ only in their first number: 1 is PCM, 3 is float.
+        return .Some(Wave { channels, rate, container, valid: if valid == 0u16 { container } else { valid }, mask: u32_at(b, 20u64), float: u32_at(b, 24u64) == 3u32 })
+    }
+    .Some(Wave { channels, rate, container, valid: container, mask: usual_mask(channels), float: tag == WAVE_FLOAT })
+}
+
+/// Writes a format as a 40-byte `WAVEFORMATEXTENSIBLE`.
+pub fn wave_bytes(w: Wave) -> Vec<u8> {
+    let frame: u16 = w.channels * (w.container / 8u16)
+    let out: Vec<u8> = []
+    out.push_u16_le(WAVE_EXTENSIBLE)
+    out.push_u16_le(w.channels)
+    out.push_u32_le(w.rate)
+    out.push_u32_le(w.rate * frame.to_u32())
+    out.push_u16_le(frame)
+    out.push_u16_le(w.container)
+    // 22 more bytes follow the basic 18.
+    out.push_u16_le(22u16)
+    out.push_u16_le(w.valid)
+    out.push_u32_le(w.mask)
+    for x in move guid(if w.float { SUBTYPE_FLOAT } else { SUBTYPE_PCM }) {
+        out.push(x)
+    }
+    out
+}
+
+/// A GUID in the byte order Windows keeps it in memory, from its usual written form.
+pub fn guid(text: str) -> Vec<u8> {
+    let b: Vec<u8> = std.enc.hex_decode_vec(std.text.replace(text, "-", "")) catch { std.Malformed { .. } => [] }
+    if b.len() != 16u64 {
+        return Vec.filled(16u64, 0u8)
+    }
+    [b[3u64], b[2u64], b[1u64], b[0u64], b[5u64], b[4u64], b[7u64], b[6u64], b[8u64], b[9u64], b[10u64], b[11u64], b[12u64], b[13u64], b[14u64], b[15u64]]
+}
+
+/// A property key: the property set's GUID, then the property's number.
+priv fn property_key(set: str, id: u32) -> Vec<u8> {
+    let key: Vec<u8> = guid(set)
+    key.push_u32_le(id)
+    key
+}
+
+/// The address of function number `slot` in the table of the COM object at `object`.
+priv fn method(object: u64, slot: u64) -> u64 needs { std.Unsafe } {
+    let table: u64 = std.ffi.Ptr.from_raw<u64>(object).read()
+    std.ffi.Ptr.from_raw<u64>(table).read_at(slot)
+}
+
+priv fn drop_object(object: u64) needs { std.Unsafe, AudioSys } {
+    if object != 0u64 {
+        let _left: u32 = AudioSys.release(method(object, SLOT_RELEASE), object)
+    }
+}
+
+priv fn checked(op: str, result: i32) fails { AudioError } {
+    if result < 0i32 {
+        fail AudioError { op: op.clone(), code: result }
+    }
+}
+
+/// The NUL-terminated UTF-16 text at `address`.
+priv fn wide_text(address: u64) -> str needs { std.Unsafe } {
+    if address == 0u64 {
+        return ""
+    }
+    let units: Vec<u16> = []
+    let at: std.ffi.Ptr<u16> = std.ffi.Ptr.from_raw<u16>(address)
+    loop (i: u64 = 0u64) {
+        let unit: u16 = at.read_at(i)
+        if unit == 0u16 || i >= 1024u64 {
+            break
+        }
+        units.push(unit)
+        continue(i + 1u64)
+    }
+    std.sys.utf16_to_utf8(units) catch { std.sys.Utf16Invalid { .. } => "" }
+}
+
+/// A text property of an endpoint, or nothing when it has no such property.
+priv fn text_property(store: u64, set: str, id: u32) -> str needs { std.Unsafe, AudioSys } {
+    let key: Vec<u8> = property_key(set, id)
+    // A PROPVARIANT is 24 bytes: the type in the low 16 bits, the value in the second word.
+    let variant: Vec<u64> = Vec.filled(3u64, 0u64)
+    let result: i32 = {
+        let v: [u64] = variant.slice_mut(0u64, 3u64)
+        AudioSys.get_value(method(store, STORE_GET_VALUE), store, key.view_of(), mut v)
+    }
+    let text: str = if result >= 0i32 && (variant[0u64] & 0xffffu64) == VT_LPWSTR { wide_text(variant[1u64]) } else { "" }
+    let _cleared: i32 = {
+        let v: [u64] = variant.slice_mut(0u64, 3u64)
+        AudioSys.variant_clear(mut v)
+    }
+    text
+}
+
+/// A binary property of an endpoint, or nothing when it has no such property.
+priv fn blob_property(store: u64, set: str, id: u32) -> Vec<u8> needs { std.Unsafe, AudioSys } {
+    let key: Vec<u8> = property_key(set, id)
+    let variant: Vec<u64> = Vec.filled(3u64, 0u64)
+    let result: i32 = {
+        let v: [u64] = variant.slice_mut(0u64, 3u64)
+        AudioSys.get_value(method(store, STORE_GET_VALUE), store, key.view_of(), mut v)
+    }
+    let out: Vec<u8> = []
+    // For a blob the second word starts with its length and the third is where it is.
+    if result >= 0i32 && (variant[0u64] & 0xffffu64) == VT_BLOB && variant[2u64] != 0u64 {
+        let n: u64 = variant[1u64] & 0xffffffffu64
+        let at: std.ffi.Ptr<u8> = std.ffi.Ptr.from_raw<u8>(variant[2u64])
+        for i in 0u64..(if n > 128u64 { 128u64 } else { n }) {
+            out.push(at.read_at(i))
+        }
+    }
+    let _cleared: i32 = {
+        let v: [u64] = variant.slice_mut(0u64, 3u64)
+        AudioSys.variant_clear(mut v)
+    }
+    out
+}
+
+/// The format Windows runs an endpoint at, from its opened property store.
+priv fn stored_wave(store: u64) -> Option<Wave> needs { std.Unsafe, AudioSys } {
+    let blob: Vec<u8> = blob_property(store, FMTID_AUDIO_ENGINE, PID_DEVICE_FORMAT)
+    parse_wave(blob.view_of())
+}
+
+priv fn format_of(wave: Option<Wave>) -> Format {
+    match wave {
+        .Some(w) => Format { rate: w.rate, bits: w.valid, channels: w.channels },
+        .None => Format {},
+    }
+}
+
+priv fn endpoint_id(device: u64) -> str needs { std.Unsafe, AudioSys } {
+    let address: u64 = 0u64
+    let result: i32 = AudioSys.get_id(method(device, DEVICE_GET_ID), device, mut address)
+    if result < 0i32 {
+        return ""
+    }
+    let text: str = wide_text(address)
+    AudioSys.co_free(address)
+    text
+}
+
+priv fn enumerator() -> u64 needs { std.Unsafe, AudioSys } fails { AudioError } {
+    let started: i32 = AudioSys.co_initialize(0u64, COINIT_APARTMENT)
+    if started < 0i32 && started != CHANGED_MODE {
+        fail AudioError { op: "CoInitializeEx", code: started }
+    }
+    let object: u64 = 0u64
+    let class_id: Vec<u8> = guid(CLSID_ENUMERATOR)
+    let interface_id: Vec<u8> = guid(IID_ENUMERATOR)
+    checked("CoCreateInstance", AudioSys.co_create(class_id.view_of(), 0u64, CLSCTX_ALL, interface_id.view_of(), mut object))?
+    object
+}
+
+/// An endpoint's volume control object. Release it with `drop_object`.
+priv fn volume_control(device: u64) -> u64 needs { std.Unsafe, AudioSys } fails { AudioError } {
+    let control: u64 = 0u64
+    let interface_id: Vec<u8> = guid(IID_ENDPOINT_VOLUME)
+    checked("IMMDevice.Activate", AudioSys.activate(method(device, DEVICE_ACTIVATE), device, interface_id.view_of(), CLSCTX_ALL, 0u64, mut control))?
+    control
+}
+
+/// The identifier of the endpoint Windows uses by default for playback or recording.
+priv fn default_id(enumerator: u64, flow: u32) -> str needs { std.Unsafe, AudioSys } {
+    let device: u64 = 0u64
+    let result: i32 = AudioSys.default_endpoint(method(enumerator, ENUMERATOR_DEFAULT_ENDPOINT), enumerator, flow, ROLE_CONSOLE, mut device)
+    if result < 0i32 || device == 0u64 {
+        return ""
+    }
+    let id: str = endpoint_id(device)
+    drop_object(device)
+    id
+}
+
+/// Reads one endpoint. `None` when it does not belong to a device whose name contains `owner`.
+priv fn describe(device: u64, owner: str, recording: bool, default: str) -> Option<Endpoint> needs { std.Unsafe, AudioSys } fails { AudioError } {
+    let store: u64 = 0u64
+    checked("IMMDevice.OpenPropertyStore", AudioSys.open_store(method(device, DEVICE_OPEN_STORE), device, STGM_READ, mut store))?
+    let device_name: str = text_property(store, FMTID_INTERFACE, PID_INTERFACE_NAME)
+    let name: str = text_property(store, FMTID_DEVICE, PID_DESCRIPTION)
+    let format: Format = format_of(stored_wave(store))
+    drop_object(store)
+    if !device_name.contains(owner) {
+        return .None
+    }
+    let control: u64 = volume_control(device)?
+    let volume: f32 = 0.0f32
+    let decibels: f32 = 0.0f32
+    let muted: i32 = 0i32
+    let got_volume: i32 = AudioSys.get_level(method(control, VOLUME_GET_SCALAR), control, mut volume)
+    let got_decibels: i32 = AudioSys.get_level(method(control, VOLUME_GET_DECIBELS), control, mut decibels)
+    let got_mute: i32 = AudioSys.get_flag(method(control, VOLUME_GET_MUTE), control, mut muted)
+    drop_object(control)
+    checked("IAudioEndpointVolume.GetMasterVolumeLevelScalar", got_volume)?
+    checked("IAudioEndpointVolume.GetMasterVolumeLevel", got_decibels)?
+    checked("IAudioEndpointVolume.GetMute", got_mute)?
+    let id: str = endpoint_id(device)
+    let is_default: bool = !id.is_empty() && id == default
+    .Some(Endpoint { id, name, recording, volume, decibels, muted: muted != 0i32, is_default, format })
+}
+
+priv fn endpoints_of(enumerator: u64, flow: u32, owner: str, mut out: Vec<Endpoint>) needs { std.Unsafe, AudioSys } fails { AudioError } {
+    let default: str = default_id(enumerator, flow)
+    let collection: u64 = 0u64
+    checked("IMMDeviceEnumerator.EnumAudioEndpoints", AudioSys.enum_endpoints(method(enumerator, ENUMERATOR_ENUM_ENDPOINTS), enumerator, flow, DEVICE_STATE_ACTIVE, mut collection))?
+    let n: u32 = 0u32
+    let counted: i32 = AudioSys.count(method(collection, COLLECTION_COUNT), collection, mut n)
+    if counted < 0i32 {
+        drop_object(collection)
+        fail AudioError { op: "IMMDeviceCollection.GetCount", code: counted }
+    }
+    for i in 0u32..n {
+        let device: u64 = 0u64
+        let got: i32 = AudioSys.item(method(collection, COLLECTION_ITEM), collection, i, mut device)
+        if got < 0i32 || device == 0u64 {
+            continue
+        }
+        let read: Result<Option<Endpoint>, AudioError> = try describe(device, owner, flow == FLOW_CAPTURE, default)
+        drop_object(device)
+        match move read {
+            .Ok(.Some(e)) => out.push(e),
+            .Ok(.None) => {},
+            .Err(e) => {
+                drop_object(collection)
+                fail e
+            },
+        }
+    }
+    drop_object(collection)
+}
+
+/// The active playback and recording endpoints of the device whose name contains `owner`,
+/// playback first.
+pub fn endpoints(owner: str) -> Vec<Endpoint> needs { std.Unsafe, AudioSys } fails { AudioError } {
+    let e: u64 = enumerator()?
+    let out: Vec<Endpoint> = []
+    let read: Result<(), AudioError> = try {
+        endpoints_of(e, FLOW_RENDER, owner, mut out)?
+        endpoints_of(e, FLOW_CAPTURE, owner, mut out)?
+    }
+    drop_object(e)
+    if read is .Err(err) {
+        fail err
+    }
+    out
+}
+
+/// The endpoint with this identifier. Release it with `drop_object`.
+priv fn device_of(id: str) -> u64 needs { std.Unsafe, AudioSys } fails { AudioError } {
+    let e: u64 = enumerator()?
+    let wide: Vec<u16> = std.sys.utf8_to_utf16_nul(id)
+    let device: u64 = 0u64
+    let got: i32 = AudioSys.get_device(method(e, ENUMERATOR_GET_DEVICE), e, wide.view_of(), mut device)
+    drop_object(e)
+    checked("IMMDeviceEnumerator.GetDevice", got)?
+    device
+}
+
+/// The volume control object of the endpoint with this identifier. Release it with `drop_object`.
+priv fn control_of(id: str) -> u64 needs { std.Unsafe, AudioSys } fails { AudioError } {
+    let device: u64 = device_of(id)?
+    let control: Result<u64, AudioError> = try volume_control(device)
+    drop_object(device)
+    match move control {
+        .Ok(c) => c,
+        .Err(err) => fail err,
+    }
+}
+
+/// Moves an endpoint's Windows volume slider. `volume` is 0.0 to 1.0.
+pub fn set_volume(id: str, volume: f32) needs { std.Unsafe, AudioSys } fails { AudioError } {
+    let control: u64 = control_of(id)?
+    let result: i32 = AudioSys.set_level(method(control, VOLUME_SET_SCALAR), control, std.f32.clamp(volume, 0.0f32, 1.0f32), 0u64)
+    drop_object(control)
+    checked("IAudioEndpointVolume.SetMasterVolumeLevelScalar", result)?
+}
+
+pub fn set_mute(id: str, muted: bool) needs { std.Unsafe, AudioSys } fails { AudioError } {
+    let control: u64 = control_of(id)?
+    let result: i32 = AudioSys.set_flag(method(control, VOLUME_SET_MUTE), control, if muted { 1i32 } else { 0i32 }, 0u64)
+    drop_object(control)
+    checked("IAudioEndpointVolume.SetMute", result)?
+}
+
+/// The format an endpoint runs at now, read from the endpoint itself.
+priv fn current_wave(device: u64) -> Option<Wave> needs { std.Unsafe, AudioSys } fails { AudioError } {
+    let store: u64 = 0u64
+    checked("IMMDevice.OpenPropertyStore", AudioSys.open_store(method(device, DEVICE_OPEN_STORE), device, STGM_READ, mut store))?
+    let wave: Option<Wave> = stored_wave(store)
+    drop_object(store)
+    wave
+}
+
+/// The object that answers what formats an endpoint accepts. Release it with `drop_object`.
+priv fn audio_client(device: u64) -> u64 needs { std.Unsafe, AudioSys } fails { AudioError } {
+    let client: u64 = 0u64
+    let interface_id: Vec<u8> = guid(IID_AUDIO_CLIENT)
+    checked("IMMDevice.Activate", AudioSys.activate(method(device, DEVICE_ACTIVATE), device, interface_id.view_of(), CLSCTX_ALL, 0u64, mut client))?
+    client
+}
+
+/// How Windows would write `bits`-bit samples at `rate` for this endpoint, if its hardware
+/// takes them. 24-bit samples come either packed in three bytes or padded to four; whichever
+/// the endpoint accepts is used.
+priv fn layout_for(client: u64, now: Wave, rate: u32, bits: u16) -> Option<Wave> needs { std.Unsafe, AudioSys } {
+    let containers: Vec<u16> = if bits == 24u16 { [24u16, 32u16] } else { [bits] }
+    for container in move containers {
+        let wave: Wave = Wave { channels: now.channels, rate, container, valid: bits, mask: now.mask, float: false }
+        let bytes: Vec<u8> = wave_bytes(wave)
+        if AudioSys.format_supported(method(client, CLIENT_IS_FORMAT_SUPPORTED), client, SHARE_EXCLUSIVE, bytes.view_of(), 0u64) == 0i32 {
+            return .Some(wave)
+        }
+    }
+    .None
+}
+
+priv fn quality_of(device: u64) -> Quality needs { std.Unsafe, AudioSys } fails { AudioError } {
+    let now: Option<Wave> = current_wave(device)?
+    let .Some(wave) = now else {
+        return Quality { current: Format {}, choices: [] }
+    }
+    let client: u64 = audio_client(device)?
+    let choices: Vec<Format> = []
+    for rate in move rates() {
+        for bits in move depths() {
+            if layout_for(client, wave, rate, bits) is .Some(_) {
+                choices.push(Format { rate, bits, channels: wave.channels })
+            }
+        }
+    }
+    drop_object(client)
+    Quality { current: format_of(now), choices }
+}
+
+/// The format an endpoint runs at and the ones its hardware accepts, lowest sample rate first.
+pub fn quality(id: str) -> Quality needs { std.Unsafe, AudioSys } fails { AudioError } {
+    let device: u64 = device_of(id)?
+    let read: Result<Quality, AudioError> = try quality_of(device)
+    drop_object(device)
+    match move read {
+        .Ok(q) => q,
+        .Err(err) => fail err,
+    }
+}
+
+priv fn wanted_layout(device: u64, wanted: Format) -> Option<Wave> needs { std.Unsafe, AudioSys } fails { AudioError } {
+    let now: Option<Wave> = current_wave(device)?
+    let .Some(wave) = now else {
+        return .None
+    }
+    let client: u64 = audio_client(device)?
+    let layout: Option<Wave> = layout_for(client, wave, wanted.rate, wanted.bits)
+    drop_object(client)
+    layout
+}
+
+/// Changes the sample rate and bit depth Windows runs an endpoint at, as the "Default Format"
+/// box of the Windows sound settings does. Sound playing through the endpoint stops for a
+/// moment. Fails when the endpoint's hardware does not accept the format.
+pub fn set_format(id: str, wanted: Format) needs { std.Unsafe, AudioSys } fails { AudioError } {
+    let device: u64 = device_of(id)?
+    let found: Result<Option<Wave>, AudioError> = try wanted_layout(device, wanted)
+    drop_object(device)
+    let layout: Option<Wave> = match move found {
+        .Ok(l) => l,
+        .Err(err) => fail err,
+    }
+    let .Some(wave) = layout else {
+        fail AudioError { op: "IAudioClient.IsFormatSupported", code: UNSUPPORTED_FORMAT }
+    }
+    let policy: u64 = 0u64
+    let class_id: Vec<u8> = guid(CLSID_POLICY_CONFIG)
+    let interface_id: Vec<u8> = guid(IID_POLICY_CONFIG)
+    checked("CoCreateInstance", AudioSys.co_create(class_id.view_of(), 0u64, CLSCTX_ALL, interface_id.view_of(), mut policy))?
+    let wide: Vec<u16> = std.sys.utf8_to_utf16_nul(id)
+    // Windows mixes every program's sound as 32-bit float at the endpoint's sample rate.
+    let device_format: Vec<u8> = wave_bytes(wave)
+    let mix_format: Vec<u8> = wave_bytes(Wave { container: 32u16, valid: 32u16, float: true, ..wave })
+    let result: i32 = AudioSys.set_device_format(method(policy, POLICY_SET_DEVICE_FORMAT), policy, wide.view_of(), device_format.view_of(), mix_format.view_of())
+    drop_object(policy)
+    checked("IPolicyConfig.SetDeviceFormat", result)?
+}
+
+test "reads and writes sound formats as Windows keeps them" {
+    let wave: Wave = Wave { channels: 2u16, rate: 96000u32, container: 32u16, valid: 24u16, mask: 3u32, float: false }
+    let bytes: Vec<u8> = wave_bytes(wave)
+    assert bytes.len() == 40u64
+    // 2 channels of 4 bytes at 96000 a second.
+    assert u32_at(bytes.view_of(), 8u64) == 768000u32 && u16_at(bytes.view_of(), 12u64) == 8u16
+    assert parse_wave(bytes.view_of()) is .Some(back) && back == wave
+    let float: Wave = Wave { float: true, valid: 32u16, ..wave }
+    assert parse_wave(wave_bytes(float).view_of()) is .Some(f) && f.float
+    assert parse_wave([1u8, 0u8]) is .None
+}
+
+test "reads a plain 16-bit stereo format" {
+    // WAVEFORMATEX: PCM, 2 channels, 44100 Hz, 176400 bytes a second, 4-byte frames, 16 bits.
+    let plain: Vec<u8> = [1u8, 0u8, 2u8, 0u8, 0x44u8, 0xacu8, 0u8, 0u8, 0x10u8, 0xb1u8, 2u8, 0u8, 4u8, 0u8, 16u8, 0u8]
+    assert parse_wave(plain.view_of()) is .Some(w) && w.rate == 44100u32 && w.valid == 16u16 && w.channels == 2u16 && w.mask == 3u32 && !w.float
+}
+
+test "writes GUIDs in Windows memory order" {
+    // The HID device class GUID, whose memory form is spelled out in oca.hid.
+    let g: Vec<u8> = guid("4d1e55b2-f16f-11cf-88cb-001111000030")
+    assert g == [0xb2u8, 0x55u8, 0x1eu8, 0x4du8, 0x6fu8, 0xf1u8, 0xcfu8, 0x11u8, 0x88u8, 0xcbu8, 0x00u8, 0x11u8, 0x11u8, 0x00u8, 0x00u8, 0x30u8]
+    assert guid("not a guid") == Vec.filled(16u64, 0u8)
+}
+
+test "a property key is the set's GUID followed by the property number" {
+    let key: Vec<u8> = property_key(FMTID_DEVICE, PID_DESCRIPTION)
+    assert key.len() == 20u64
+    assert key[0u64] == 0x4eu8 && key[15u64] == 0xe0u8
+    assert key[16u64] == 2u8 && key[19u64] == 0u8
+}

@@ -1,0 +1,1010 @@
+/// Wire format of the Sound Blaster control protocol, as observed on a Sound Blaster G8.
+///
+/// Every HID report is 65 bytes: a zero report ID, then `5a <command> <length> <payload...>`,
+/// zero-padded. Multi-byte integers are little-endian.
+///
+///   02 acknowledge     <command> <status> <echo...>        status >= 80 is a refusal
+///   09 device info     request <what>; 00 identity, 02 firmware text, 03 serial text
+///   10 effect support  request (empty); reply <mask u32> <unavailable u32>
+///   11 effect get      request <n> (<module> <id>)*n; reply <n> 00 (<module> <id> <f32>)*n
+///   12 effect set      request <n> (<module> <id> <f32>)*n; answered by 02 and then 11
+///   21 mixer controls  request (empty); reply <total> <n> <more> <first> (<kind+flags> <side>)*n
+///   22 mixer ranges    request <n> <index>*n; reply <n> <more> (<index> <max u16> <min u16> <step u16>)*n
+///   23 mixer level     request 01 <index> | 00 <index> <level u16>; reply <index> <level u16>
+///   24 mixer mute      request 01 <index> | 00 <index> <muted>; reply <index> <muted>
+///   26 switches        request 05 | 08 ffff <mask> | 07 <id u16> <on u16>; replies 05 .. <id u16>*n, 08 ffff <mask u64>
+///   2c output          request 01 | 00 <target u32>; reply 01 <target u32>
+///   39 features        request 02 | 01 <mask u32> | 00 <bit> <on>; replies 02 <mask u32> .., 01 <mask u32>
+///   6c audio filter    request 02 | 01 0000 | 00 <id u16>; replies 02 <total> <n> <first> <id u16>*n, 01 <id u16>
+///   9b factory reset   request 01
+///
+/// The effects live in on-device DSP modules; each parameter is a 32-bit float addressed by
+/// `(module, id)`. The device keeps a separate set of effect values per output and reports all
+/// of them when the output changes.
+namespace oca.proto
+
+pub const REPORT_LEN: u64 = 65u64
+/// The most payload bytes one report can carry.
+pub const MAX_PAYLOAD: u64 = 61u64
+pub const MAGIC: u8 = 0x5au8
+
+pub const CMD_ACK: u8 = 0x02u8
+pub const CMD_INFO: u8 = 0x09u8
+pub const CMD_EFFECTS: u8 = 0x10u8
+pub const CMD_VALUE: u8 = 0x11u8
+pub const CMD_SET: u8 = 0x12u8
+pub const CMD_MIXER_INFO: u8 = 0x21u8
+pub const CMD_MIXER_RANGE: u8 = 0x22u8
+pub const CMD_MIXER_LEVEL: u8 = 0x23u8
+pub const CMD_MIXER_MUTE: u8 = 0x24u8
+pub const CMD_SWITCH: u8 = 0x26u8
+pub const CMD_OUTPUT: u8 = 0x2cu8
+pub const CMD_FEATURE: u8 = 0x39u8
+pub const CMD_FILTER: u8 = 0x6cu8
+pub const CMD_RESET: u8 = 0x9bu8
+
+pub const MOD_MIC: u8 = 0x95u8
+pub const MOD_PLAYBACK: u8 = 0x96u8
+pub const MOD_DECODER: u8 = 0x97u8
+
+/// The most effect values one reply report can carry.
+pub const MAX_VALUES: u64 = 9u64
+
+// ---------------------------------------------------------------------------------------------
+// Reports
+
+/// A full-size report carrying `command` and `payload`.
+pub fn report_of(command: u8, payload: [u8]) -> Vec<u8> requires payload.len() <= MAX_PAYLOAD {
+    let report: Vec<u8> = Vec.filled(REPORT_LEN, 0u8)
+    report[1u64] = MAGIC
+    report[2u64] = command
+    report[3u64] = payload.len().to_u8()
+    for i in 0..payload.len() {
+        report[4u64 + i] = payload[i]
+    }
+    report
+}
+
+/// The payload of `report` when it carries `command`; empty otherwise.
+priv fn body(report: [u8], command: u8) -> [u8] {
+    if report.len() < 4u64 || report[1u64] != MAGIC || report[2u64] != command {
+        return report[0u64..0u64]
+    }
+    let end: u64 = 4u64 + report[3u64].to_u64()
+    if end > report.len() {
+        return report[0u64..0u64]
+    }
+    report[4u64..end]
+}
+
+priv fn u16_at(b: [u8], at: u64) -> u16 {
+    b[at].to_u16() | (b[at + 1u64].to_u16() << 8u16)
+}
+
+priv fn u32_at(b: [u8], at: u64) -> u32 {
+    b[at].to_u32() | (b[at + 1u64].to_u32() << 8u32) | (b[at + 2u64].to_u32() << 16u32) | (b[at + 3u64].to_u32() << 24u32)
+}
+
+priv fn low(x: u16) -> u8 {
+    (x & 0xffu16).to_u8()
+}
+
+priv fn high(x: u16) -> u8 {
+    (x >> 8u16).to_u8()
+}
+
+priv fn hex2(b: u8) -> str {
+    std.enc.hex_str([b])
+}
+
+/// The printable ASCII text at the start of `b`, skipping one leading length byte if present.
+priv fn text_of(b: [u8]) -> str {
+    let out: str = ""
+    for i in 0..b.len() {
+        let c: u8 = b[i]
+        if c >= 0x20u8 && c < 0x7fu8 {
+            out.push_byte(c)
+        } else if !(i == 0u64 && out.is_empty()) {
+            break
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Acknowledgements
+
+/// The device's answer to a request that carries no data of its own.
+@derive(Copy, Eq)
+pub struct Ack {
+    command: u8,
+    status: u8,
+}
+
+pub fn Ack.ok(a: Ack) -> bool {
+    a.status < 0x80u8
+}
+
+/// Why a request was refused, in words.
+pub fn status_text(status: u8) -> str {
+    match status {
+        0x00u8 => "ok",
+        0x01u8 => "ok, more data follows",
+        0x02u8 => "ok, with conditions",
+        0x81u8 => "not supported by this device",
+        0x82u8 => "not available right now",
+        0x83u8 => "invalid parameter",
+        0x84u8 => "invalid length",
+        0x85u8 => "device is still starting",
+        _ => "refused",
+    }
+}
+
+/// The acknowledgement a report carries, if it is one.
+pub fn parse_ack(report: [u8]) -> Option<Ack> {
+    let b: [u8] = body(report, CMD_ACK)
+    if b.len() < 2u64 {
+        return .None
+    }
+    .Some(Ack { command: b[0u64], status: b[1u64] })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Effect parameters
+
+/// How a parameter's float is shown to, and accepted from, a person.
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    /// 0.0 or 1.0, shown as `off` / `on`.
+    Toggle,
+    /// 0.0 to 1.0, shown as 0% to 100%.
+    Percent,
+    /// Gain in dB.
+    Decibel,
+    /// Frequency in Hz.
+    Hertz,
+    /// A plain number from `lo` to `hi`.
+    Level,
+    /// One of a few named values.
+    Mode,
+    /// A number that only presets and profiles write; shown but not set by hand.
+    Number,
+}
+
+pub struct Param {
+    name: str,
+    module: u8,
+    id: u8,
+    kind: Kind,
+    lo: f32 = 0.0f32,
+    hi: f32 = 1.0f32,
+    /// For `.Mode`: the names of the values `lo`, `lo + 1`, ... separated by `|`.
+    choices: str = "",
+}
+
+/// A parameter value reported by the device.
+@derive(Copy)
+pub struct Value {
+    module: u8,
+    id: u8,
+    value: f32,
+}
+
+/// The text given for a setting cannot be used. `want` says what is accepted.
+pub struct BadValue {
+    text: str,
+    want: str,
+}
+
+priv fn p(name: str, module: u8, id: u8, kind: Kind) -> Param {
+    match kind {
+        .Decibel => Param { name: name.clone(), module, id, kind, lo: -12.0f32, hi: 12.0f32 },
+        .Hertz => Param { name: name.clone(), module, id, kind, lo: 10.0f32, hi: 300.0f32 },
+        .Level => Param { name: name.clone(), module, id, kind, lo: 0.0f32, hi: 100.0f32 },
+        _ => Param { name: name.clone(), module, id, kind },
+    }
+}
+
+priv fn mode(name: str, module: u8, id: u8, first: f32, choices: str) -> Param {
+    let count: u64 = choices.split("|").len()
+    Param { name: name.clone(), module, id, kind: .Mode, lo: first, hi: first + (count - 1u64).to_f64().to_f32(), choices: choices.clone() }
+}
+
+/// The ten graphic equalizer bands, in order, as they appear in setting names.
+pub fn eq_bands() -> Vec<str> {
+    ["31hz", "62hz", "125hz", "250hz", "500hz", "1khz", "2khz", "4khz", "8khz", "16khz"]
+}
+
+/// The eight microphone equalizer bands.
+pub fn mic_eq_bands() -> Vec<str> {
+    ["31hz", "62hz", "125hz", "250hz", "500hz", "1khz", "2khz", "4khz"]
+}
+
+/// The eight voice morphing parameters, in device order.
+pub fn voice_params() -> Vec<str> {
+    ["formant-1", "formant-2", "formant-3", "pitch", "envelope", "variability", "quiver", "contour"]
+}
+
+/// Every effect parameter this tool knows, in display order.
+pub fn params() -> Vec<Param> {
+    let all: Vec<Param> = [
+        p("surround", MOD_PLAYBACK, 0x00u8, .Toggle),
+        p("surround-level", MOD_PLAYBACK, 0x01u8, .Percent),
+        p("crystalizer", MOD_PLAYBACK, 0x07u8, .Toggle),
+        p("crystalizer-level", MOD_PLAYBACK, 0x08u8, .Percent),
+        p("bass", MOD_PLAYBACK, 0x18u8, .Toggle),
+        p("bass-level", MOD_PLAYBACK, 0x19u8, .Percent),
+        p("bass-crossover", MOD_PLAYBACK, 0x17u8, .Hertz),
+        p("smart-volume", MOD_PLAYBACK, 0x04u8, .Toggle),
+        p("smart-volume-level", MOD_PLAYBACK, 0x05u8, .Percent),
+        mode("smart-volume-mode", MOD_PLAYBACK, 0x06u8, 0.0f32, "normal|loud|night"),
+        p("dialog-plus", MOD_PLAYBACK, 0x02u8, .Toggle),
+        p("dialog-plus-level", MOD_PLAYBACK, 0x03u8, .Percent),
+        p("eq", MOD_PLAYBACK, 0x09u8, .Toggle),
+        p("eq-preamp", MOD_PLAYBACK, 0x0au8, .Decibel),
+    ]
+    let bands: Vec<str> = eq_bands()
+    for i in 0..bands.len() {
+        all.push(p("eq-${bands[i]}", MOD_PLAYBACK, 0x0bu8 + i.to_u8(), .Decibel))
+    }
+    all.push(p("mic-echo-cancel", MOD_MIC, 0x00u8, .Toggle))
+    all.push(p("mic-noise-reduction", MOD_MIC, 0x04u8, .Toggle))
+    all.push(p("mic-noise-reduction-level", MOD_MIC, 0x05u8, .Level))
+    all.push(p("mic-smart-volume", MOD_MIC, 0x2cu8, .Toggle))
+    all.push(p("mic-smart-volume-level", MOD_MIC, 0x2du8, .Percent))
+    all.push(p("mic-voice-fx", MOD_MIC, 0x0au8, .Toggle))
+    let voice: Vec<str> = voice_params()
+    for i in 0..voice.len() {
+        all.push(p("mic-voice-${voice[i]}", MOD_MIC, 0x0bu8 + i.to_u8(), .Number))
+    }
+    all.push(p("mic-eq", MOD_MIC, 0x13u8, .Toggle))
+    let mic_bands: Vec<str> = mic_eq_bands()
+    for i in 0..mic_bands.len() {
+        all.push(p("mic-eq-${mic_bands[i]}", MOD_MIC, 0x14u8 + i.to_u8(), .Decibel))
+    }
+    all.push(mode("decoder-dynamic-range", MOD_DECODER, 0x02u8, 1.0f32, "full|normal|night"))
+    all
+}
+
+pub fn find_param(name: str) -> Option<Param> {
+    for candidate in move params() {
+        if candidate.name == name {
+            return .Some(candidate)
+        }
+    }
+    .None
+}
+
+/// The known parameter at `(module, id)`, if any.
+pub fn param_at(module: u8, id: u8) -> Option<Param> {
+    for candidate in move params() {
+        if candidate.module == module && candidate.id == id {
+            return .Some(candidate)
+        }
+    }
+    .None
+}
+
+/// Output report asking the device for one parameter.
+pub fn get_request(module: u8, id: u8) -> Vec<u8> {
+    report_of(CMD_VALUE, [0x01u8, module, id])
+}
+
+/// Output report asking for several parameters at once. The device answers all or none.
+pub fn get_many_request(wanted: [Param]) -> Vec<u8> requires wanted.len() >= 1u64 && wanted.len() <= MAX_VALUES {
+    let payload: Vec<u8> = [wanted.len().to_u8()]
+    for w in wanted {
+        payload.push(w.module)
+        payload.push(w.id)
+    }
+    report_of(CMD_VALUE, payload.view_of())
+}
+
+/// Output report setting one parameter.
+pub fn set_request(module: u8, id: u8, value: f32) -> Vec<u8> {
+    let bits: u32 = std.f32.to_bits(value)
+    report_of(CMD_SET, [
+        0x01u8,
+        module,
+        id,
+        (bits & 0xffu32).to_u8(),
+        ((bits >> 8u32) & 0xffu32).to_u8(),
+        ((bits >> 16u32) & 0xffu32).to_u8(),
+        (bits >> 24u32).to_u8(),
+    ])
+}
+
+/// Every value carried by a value report, in order. Empty for any other kind of report.
+pub fn parse_values(report: [u8]) -> Vec<Value> {
+    let out: Vec<Value> = []
+    let b: [u8] = body(report, CMD_VALUE)
+    if b.len() < 2u64 || b[1u64] != 0x00u8 {
+        return out
+    }
+    let count: u64 = b[0u64].to_u64()
+    if count == 0u64 || b.len() != 2u64 + 6u64 * count {
+        return out
+    }
+    for i in 0..count {
+        let at: u64 = 2u64 + 6u64 * i
+        out.push(Value { module: b[at], id: b[at + 1u64], value: std.f32.from_bits(u32_at(b, at + 2u64)) })
+    }
+    out
+}
+
+/// The value a report carries for `(module, id)`, if it carries one.
+pub fn value_of(report: [u8], module: u8, id: u8) -> Option<Value> {
+    for v in move parse_values(report) {
+        if v.module == module && v.id == id {
+            return .Some(v)
+        }
+    }
+    .None
+}
+
+priv fn choice_names(param: Param) -> Vec<str> {
+    param.choices.split("|")
+}
+
+/// Human-readable form of a parameter value.
+pub fn format_value(param: Param, value: f32) -> str {
+    let v: f64 = value.to_f64()
+    match param.kind {
+        .Toggle => if v >= 0.5f64 { "on" } else { "off" },
+        .Percent => "${std.text.fmt_f64_fixed(v * 100.0f64, 0u64)}%",
+        .Decibel => "${std.text.fmt_f64_fixed(v, 1u64)} dB",
+        .Hertz => "${std.text.fmt_f64_fixed(v, 0u64)} Hz",
+        .Level => std.text.fmt_f64_fixed(v, 0u64),
+        .Mode => {
+            let names: Vec<str> = choice_names(param)
+            let at: f64 = std.f64.round(v - param.lo.to_f64())
+            if at >= 0.0f64 && at < names.len().to_f64() {
+                names[at.to_u64()].clone()
+            } else {
+                std.text.fmt_f64_fixed(v, 2u64)
+            }
+        },
+        .Number => std.text.fmt_f64_fixed(v, 2u64),
+    }
+}
+
+priv fn trim_number(x: f32) -> str {
+    let v: f64 = x.to_f64()
+    if std.f64.round(v) == v { std.text.fmt_f64_fixed(v, 0u64) } else { std.text.fmt_f64_fixed(v, 2u64) }
+}
+
+/// What `parse_text` accepts for a parameter, for help output.
+pub fn accepts(param: Param) -> str {
+    match param.kind {
+        .Toggle => "on | off",
+        .Percent => "0 to 100 (%)",
+        .Decibel => "${trim_number(param.lo)} to ${trim_number(param.hi)} (dB)",
+        .Hertz => "${trim_number(param.lo)} to ${trim_number(param.hi)} (Hz)",
+        .Level => "${trim_number(param.lo)} to ${trim_number(param.hi)}",
+        .Mode => param.choices.replace("|", " | "),
+        .Number => "set by voice presets and profiles",
+    }
+}
+
+priv fn number_in(text: str, lo: f64, hi: f64, want: str) -> f64 fails { BadValue } {
+    let v: f64 = std.num.parse_f64(text) catch { std.Malformed { .. } => std.f64.NAN }
+    if std.f64.is_nan(v) || v < lo || v > hi {
+        fail BadValue { text: text.clone(), want: want.clone() }
+    }
+    v
+}
+
+/// Whether `text` means on or off.
+pub fn parse_toggle(text: str) -> bool fails { BadValue } {
+    match text {
+        "on" | "1" | "true" | "yes" => true,
+        "off" | "0" | "false" | "no" => false,
+        _ => fail BadValue { text: text.clone(), want: "on or off" },
+    }
+}
+
+/// Turns what a person typed into the float the device expects.
+pub fn parse_text(param: Param, text: str) -> f32 fails { BadValue } {
+    let lo: f64 = param.lo.to_f64()
+    let hi: f64 = param.hi.to_f64()
+    match param.kind {
+        .Toggle => if parse_toggle(text)? { 1.0f32 } else { 0.0f32 },
+        .Percent => {
+            let digits: str = if text.ends_with("%") { text[0u64..text.len() - 1u64].clone() } else { text.clone() }
+            (number_in(digits, 0.0f64, 100.0f64, "a percentage from 0 to 100")? / 100.0f64).to_f32()
+        },
+        .Decibel => number_in(text, lo, hi, "a gain in dB from ${trim_number(param.lo)} to ${trim_number(param.hi)}")?.to_f32(),
+        .Hertz => number_in(text, lo, hi, "a frequency in Hz from ${trim_number(param.lo)} to ${trim_number(param.hi)}")?.to_f32(),
+        .Level => number_in(text, lo, hi, "a number from ${trim_number(param.lo)} to ${trim_number(param.hi)}")?.to_f32(),
+        .Mode => {
+            let names: Vec<str> = choice_names(param)
+            for i in 0..names.len() {
+                if names[i] == text {
+                    return param.lo + i.to_f64().to_f32()
+                }
+            }
+            fail BadValue { text: text.clone(), want: "one of ${param.choices.replace("|", ", ")}" }
+        },
+        .Number => fail BadValue { text: text.clone(), want: "no value, because this setting is written only by presets and profiles" },
+    }
+}
+
+/// Whether a stored raw value may be written back to `param`.
+pub fn in_range(param: Param, value: f32) -> bool {
+    if !std.f32.is_finite(value) {
+        return false
+    }
+    match param.kind {
+        .Number => true,
+        _ => value >= param.lo && value <= param.hi,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Output
+
+/// Where the device sends playback.
+@derive(Copy, Eq, Show)
+pub enum Output {
+    Speakers,
+    Headphones,
+}
+
+pub fn output_code(output: Output) -> u8 {
+    match output {
+        .Speakers => 0x02u8,
+        .Headphones => 0x04u8,
+    }
+}
+
+pub fn output_name(output: Output) -> str {
+    match output {
+        .Speakers => "speakers",
+        .Headphones => "headphones",
+    }
+}
+
+pub fn output_named(text: str) -> Option<Output> {
+    match text {
+        "speakers" => .Some(Output.Speakers),
+        "headphones" => .Some(Output.Headphones),
+        _ => .None,
+    }
+}
+
+pub fn other_output(output: Output) -> Output {
+    match output {
+        .Speakers => .Headphones,
+        .Headphones => .Speakers,
+    }
+}
+
+/// Output report asking which output is active.
+pub fn output_request() -> Vec<u8> {
+    report_of(CMD_OUTPUT, [0x01u8])
+}
+
+/// Output report switching playback to `output`.
+pub fn output_select(output: Output) -> Vec<u8> {
+    report_of(CMD_OUTPUT, [0x00u8, output_code(output), 0x00u8, 0x00u8, 0x00u8])
+}
+
+/// The active output named by an output report. `.None` for any other report.
+pub fn parse_output(report: [u8]) -> Option<Output> {
+    let b: [u8] = body(report, CMD_OUTPUT)
+    if b.len() != 5u64 || b[0u64] != 0x01u8 {
+        return .None
+    }
+    match u32_at(b, 1u64) {
+        0x02u32 => .Some(Output.Speakers),
+        0x04u32 => .Some(Output.Headphones),
+        _ => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Switches: the on/off states behind the device's buttons
+
+@derive(Copy, Eq, Show)
+pub enum Switch {
+    /// Master switch for the playback effects.
+    AcousticEngine,
+    /// Scout Mode. While on, the device turns the playback effects off.
+    ScoutMode,
+    /// Master switch for the microphone effects.
+    CrystalVoice,
+}
+
+pub fn switches() -> Vec<Switch> {
+    [Switch.AcousticEngine, Switch.ScoutMode, Switch.CrystalVoice]
+}
+
+pub fn switch_id(s: Switch) -> u16 {
+    match s {
+        .AcousticEngine => 0x01u16,
+        .ScoutMode => 0x02u16,
+        .CrystalVoice => 0x11u16,
+    }
+}
+
+pub fn switch_name(s: Switch) -> str {
+    match s {
+        .AcousticEngine => "acoustic-engine",
+        .ScoutMode => "scout-mode",
+        .CrystalVoice => "crystalvoice",
+    }
+}
+
+pub fn switch_named(text: str) -> Option<Switch> {
+    for s in move switches() {
+        if switch_name(s) == text {
+            return .Some(s)
+        }
+    }
+    .None
+}
+
+/// Asks which switches the device has. Their order gives each one's bit in the state mask.
+pub fn switch_support_request() -> Vec<u8> {
+    report_of(CMD_SWITCH, [0x05u8])
+}
+
+/// Asks for the state of every switch.
+pub fn switch_state_request() -> Vec<u8> {
+    report_of(CMD_SWITCH, [0x08u8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8])
+}
+
+pub fn switch_set(s: Switch, on: bool) -> Vec<u8> {
+    let id: u16 = switch_id(s)
+    report_of(CMD_SWITCH, [0x07u8, low(id), high(id), if on { 0x01u8 } else { 0x00u8 }, 0x00u8])
+}
+
+/// The switch ids the device has, in mask-bit order. Empty for any other report.
+pub fn parse_switch_support(report: [u8]) -> Vec<u16> {
+    let out: Vec<u16> = []
+    let b: [u8] = body(report, CMD_SWITCH)
+    if b.len() < 4u64 || b[0u64] != 0x05u8 {
+        return out
+    }
+    let count: u64 = b[2u64].to_u64()
+    if b.len() < 4u64 + 2u64 * count {
+        return out
+    }
+    for i in 0..count {
+        out.push(u16_at(b, 4u64 + 2u64 * i))
+    }
+    out
+}
+
+/// The state mask of all switches. `.None` for any other report.
+pub fn parse_switch_state(report: [u8]) -> Option<u64> {
+    let b: [u8] = body(report, CMD_SWITCH)
+    if b.len() != 11u64 || b[0u64] != 0x08u8 || u16_at(b, 1u64) != 0xffffu16 {
+        return .None
+    }
+    .Some(u32_at(b, 3u64).to_u64() | (u32_at(b, 7u64).to_u64() << 32u64))
+}
+
+/// Whether `s` is on, given the device's switch ids and state mask. `.None` if it has no such switch.
+pub fn switch_is_on(ids: [u16], mask: u64, s: Switch) -> Option<bool> {
+    for i in 0..ids.len() {
+        if ids[i] == switch_id(s) && i < 64u64 {
+            return .Some(((mask >> i) & 1u64) == 1u64)
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------------------------
+// Features: device-wide on/off options
+
+pub struct Feature {
+    name: str,
+    bit: u8,
+    about: str,
+}
+
+priv fn feature(name: str, bit: u8, about: str) -> Feature {
+    Feature { name: name.clone(), bit, about: about.clone() }
+}
+
+/// Every feature this tool can name. A device supports a subset.
+pub fn features() -> Vec<Feature> {
+    [
+        feature("direct-mode", 5u8, "send audio straight to the output, bypassing all effects"),
+        feature("speaker-virtualization", 10u8, "virtual surround processing for speakers"),
+        feature("spdif-direct", 13u8, "pass optical output through without effects"),
+        feature("indicator-leds-off", 14u8, "turn off the non-essential indicator lights"),
+        feature("auto-standby", 17u8, "let the device sleep when idle"),
+        feature("usb-audio-2", 26u8, "USB Audio Class 2 mode; changing it restarts the USB connection"),
+        feature("volume-sync", 28u8, "keep the volume knob and the computer's volume in step"),
+    ]
+}
+
+pub fn feature_named(text: str) -> Option<Feature> {
+    for f in move features() {
+        if f.name == text {
+            return .Some(f)
+        }
+    }
+    .None
+}
+
+/// The feature this tool knows for a mask bit, if any.
+pub fn feature_at(bit: u8) -> Option<Feature> {
+    for f in move features() {
+        if f.bit == bit {
+            return .Some(f)
+        }
+    }
+    .None
+}
+
+/// Asks which features the device supports.
+pub fn feature_support_request() -> Vec<u8> {
+    report_of(CMD_FEATURE, [0x02u8])
+}
+
+/// Asks which features are on.
+pub fn feature_state_request() -> Vec<u8> {
+    report_of(CMD_FEATURE, [0x01u8, 0xffu8, 0xffu8, 0xffu8, 0xffu8])
+}
+
+pub fn feature_set(bit: u8, on: bool) -> Vec<u8> {
+    report_of(CMD_FEATURE, [0x00u8, bit, if on { 0x01u8 } else { 0x00u8 }])
+}
+
+/// The mask of supported features. `.None` for any other report.
+pub fn parse_feature_support(report: [u8]) -> Option<u32> {
+    let b: [u8] = body(report, CMD_FEATURE)
+    if b.len() < 5u64 || b[0u64] != 0x02u8 {
+        return .None
+    }
+    .Some(u32_at(b, 1u64))
+}
+
+/// The mask of features that are on. `.None` for any other report.
+pub fn parse_feature_state(report: [u8]) -> Option<u32> {
+    let b: [u8] = body(report, CMD_FEATURE)
+    if b.len() != 5u64 || b[0u64] != 0x01u8 {
+        return .None
+    }
+    .Some(u32_at(b, 1u64))
+}
+
+pub fn has_bit(mask: u32, bit: u8) -> bool {
+    bit < 32u8 && ((mask >> bit.to_u32()) & 1u32) == 1u32
+}
+
+// ---------------------------------------------------------------------------------------------
+// Audio (DAC reconstruction) filter
+
+pub fn filter_name(id: u16) -> str {
+    match id {
+        1u16 => "fast-minimum-phase",
+        2u16 => "slow-minimum-phase",
+        3u16 => "non-oversampling",
+        4u16 => "fast-linear-phase",
+        5u16 => "slow-linear-phase",
+        6u16 => "super-slow",
+        _ => "filter-$id",
+    }
+}
+
+pub fn filter_named(text: str) -> Option<u16> {
+    for id in 1u16..=6u16 {
+        if filter_name(id) == text {
+            return .Some(id)
+        }
+    }
+    .None
+}
+
+pub fn filter_support_request() -> Vec<u8> {
+    report_of(CMD_FILTER, [0x02u8])
+}
+
+pub fn filter_request() -> Vec<u8> {
+    report_of(CMD_FILTER, [0x01u8, 0x00u8, 0x00u8])
+}
+
+pub fn filter_set(id: u16) -> Vec<u8> {
+    report_of(CMD_FILTER, [0x00u8, low(id), high(id)])
+}
+
+/// The filter ids the device offers. Empty for any other report.
+pub fn parse_filter_support(report: [u8]) -> Vec<u16> {
+    let out: Vec<u16> = []
+    let b: [u8] = body(report, CMD_FILTER)
+    if b.len() < 4u64 || b[0u64] != 0x02u8 {
+        return out
+    }
+    let count: u64 = (b[2u64] & 0x7fu8).to_u64()
+    if b.len() < 4u64 + 2u64 * count {
+        return out
+    }
+    for i in 0..count {
+        out.push(u16_at(b, 4u64 + 2u64 * i))
+    }
+    out
+}
+
+/// The active filter id. `.None` for any other report.
+pub fn parse_filter(report: [u8]) -> Option<u16> {
+    let b: [u8] = body(report, CMD_FILTER)
+    if b.len() != 3u64 || b[0u64] != 0x01u8 {
+        return .None
+    }
+    .Some(u16_at(b, 1u64))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Mixer: the device's own level and mute controls
+
+/// What a mixer control adjusts, from its kind code.
+pub fn mixer_name(kind: u8) -> str {
+    match kind {
+        0x01u8 => "speakers",
+        0x02u8 => "headphones",
+        0x03u8 => "mic",
+        0x04u8 => "line-in",
+        0x05u8 => "what-u-hear",
+        0x09u8 => "spdif-in",
+        0x0cu8 => "external-mic",
+        0x0fu8 => "mic-monitor",
+        0x10u8 => "line-in-monitor",
+        0x11u8 => "spdif-in-monitor",
+        _ => "control-$kind",
+    }
+}
+
+@derive(Copy, Eq)
+pub struct MixerRange {
+    index: u8,
+    max: u16,
+    min: u16,
+    step: u16,
+}
+
+@derive(Copy, Eq)
+pub struct MixerLevel {
+    index: u8,
+    level: u16,
+}
+
+@derive(Copy, Eq)
+pub struct MixerMute {
+    index: u8,
+    muted: bool,
+}
+
+pub fn mixer_info_request() -> Vec<u8> {
+    report_of(CMD_MIXER_INFO, [])
+}
+
+/// The kind code of each mixer control, by index. Empty for any other report.
+pub fn parse_mixer_info(report: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let b: [u8] = body(report, CMD_MIXER_INFO)
+    if b.len() < 4u64 {
+        return out
+    }
+    let count: u64 = b[1u64].to_u64()
+    if b.len() < 4u64 + 2u64 * count {
+        return out
+    }
+    for i in 0..count {
+        out.push(b[4u64 + 2u64 * i] & 0x3fu8)
+    }
+    out
+}
+
+pub fn mixer_range_request(indices: [u8]) -> Vec<u8> requires indices.len() <= 32u64 {
+    let payload: Vec<u8> = [indices.len().to_u8()]
+    for i in indices {
+        payload.push(i)
+    }
+    report_of(CMD_MIXER_RANGE, payload.view_of())
+}
+
+/// The level ranges a report carries. Empty for any other report.
+pub fn parse_mixer_ranges(report: [u8]) -> Vec<MixerRange> {
+    let out: Vec<MixerRange> = []
+    let b: [u8] = body(report, CMD_MIXER_RANGE)
+    if b.len() < 2u64 {
+        return out
+    }
+    let count: u64 = b[0u64].to_u64()
+    if b.len() < 2u64 + 7u64 * count {
+        return out
+    }
+    for i in 0..count {
+        let at: u64 = 2u64 + 7u64 * i
+        out.push(MixerRange { index: b[at], max: u16_at(b, at + 1u64), min: u16_at(b, at + 3u64), step: u16_at(b, at + 5u64) })
+    }
+    out
+}
+
+pub fn mixer_level_request(index: u8) -> Vec<u8> {
+    report_of(CMD_MIXER_LEVEL, [0x01u8, index])
+}
+
+pub fn mixer_level_set(index: u8, level: u16) -> Vec<u8> {
+    report_of(CMD_MIXER_LEVEL, [0x00u8, index, low(level), high(level)])
+}
+
+pub fn parse_mixer_level(report: [u8]) -> Option<MixerLevel> {
+    let b: [u8] = body(report, CMD_MIXER_LEVEL)
+    if b.len() < 3u64 {
+        return .None
+    }
+    .Some(MixerLevel { index: b[0u64], level: u16_at(b, 1u64) })
+}
+
+pub fn mixer_mute_request(index: u8) -> Vec<u8> {
+    report_of(CMD_MIXER_MUTE, [0x01u8, index])
+}
+
+pub fn mixer_mute_set(index: u8, muted: bool) -> Vec<u8> {
+    report_of(CMD_MIXER_MUTE, [0x00u8, index, if muted { 0x01u8 } else { 0x00u8 }])
+}
+
+pub fn parse_mixer_mute(report: [u8]) -> Option<MixerMute> {
+    let b: [u8] = body(report, CMD_MIXER_MUTE)
+    if b.len() < 2u64 {
+        return .None
+    }
+    .Some(MixerMute { index: b[0u64], muted: b[1u64] != 0x00u8 })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Device information
+
+/// What the device says it is.
+@derive(Copy, Eq)
+pub struct Identity {
+    vendor: u16,
+    product: u16,
+    hardware_revision: u8,
+}
+
+pub fn identity_request() -> Vec<u8> {
+    report_of(CMD_INFO, [0x00u8])
+}
+
+pub fn firmware_request() -> Vec<u8> {
+    report_of(CMD_INFO, [0x02u8])
+}
+
+pub fn serial_request() -> Vec<u8> {
+    report_of(CMD_INFO, [0x03u8])
+}
+
+pub fn parse_identity(report: [u8]) -> Option<Identity> {
+    let b: [u8] = body(report, CMD_INFO)
+    if b.len() < 7u64 || b[0u64] != 0x00u8 {
+        return .None
+    }
+    .Some(Identity { product: u16_at(b, 1u64), hardware_revision: b[3u64], vendor: u16_at(b, 5u64) })
+}
+
+/// The firmware version text. `.None` for any other report.
+pub fn parse_firmware(report: [u8]) -> Option<str> {
+    let b: [u8] = body(report, CMD_INFO)
+    if b.len() < 2u64 || b[0u64] != 0x02u8 {
+        return .None
+    }
+    .Some(text_of(b[1u64..b.len()]))
+}
+
+/// The serial number text. `.None` for any other report.
+pub fn parse_serial(report: [u8]) -> Option<str> {
+    let b: [u8] = body(report, CMD_INFO)
+    if b.len() < 2u64 || b[0u64] != 0x03u8 {
+        return .None
+    }
+    .Some(text_of(b[1u64..b.len()]))
+}
+
+/// Asks which effect groups the device's DSP has.
+pub fn effects_request() -> Vec<u8> {
+    report_of(CMD_EFFECTS, [])
+}
+
+pub fn parse_effects(report: [u8]) -> Option<u32> {
+    let b: [u8] = body(report, CMD_EFFECTS)
+    if b.len() < 4u64 {
+        return .None
+    }
+    .Some(u32_at(b, 0u64))
+}
+
+/// The names of the effect groups set in an effect-support mask.
+pub fn effect_names(mask: u32) -> Vec<str> {
+    let all: Vec<str> = [
+        "surround", "crystalizer", "smart-volume", "bass", "bass-management", "dialog-plus", "equalizer", "voice-fx",
+        "mic-smart-volume", "noise-reduction", "echo-cancellation", "voice-focus", "profiles", "dolby-decoding",
+        "dynamic-range", "line-noise-reduction", "dual-mic", "speaker-calibration", "mic-equalizer", "optional-speaker",
+        "smart-volume-plus", "surround-v2", "dialog-plus-v2", "subwoofer-boost",
+    ]
+    let out: Vec<str> = []
+    for i in 0..all.len() {
+        if has_bit(mask, i.to_u8()) {
+            out.push(all[i].clone())
+        }
+    }
+    out
+}
+
+/// Restores the device's settings to their factory defaults.
+pub fn factory_reset_request() -> Vec<u8> {
+    report_of(CMD_RESET, [0x01u8])
+}
+
+// ---------------------------------------------------------------------------------------------
+// Explaining reports
+
+priv fn describe(v: Value) -> str {
+    let known: Option<Param> = param_at(v.module, v.id)
+    if known is .Some(param) {
+        return "${param.name} = ${format_value(param, v.value)}"
+    }
+    "${hex2(v.module)}:${hex2(v.id)} = ${std.text.fmt_f64_fixed(v.value.to_f64(), 2u64)}"
+}
+
+/// The names of the features set in `mask`, comma-separated.
+pub fn feature_list(mask: u32) -> str {
+    let names: Vec<str> = []
+    for bit in 0u8..32u8 {
+        if has_bit(mask, bit) {
+            let known: Option<Feature> = feature_at(bit)
+            if known is .Some(f) {
+                names.push(f.name.clone())
+            } else {
+                names.push("bit-$bit")
+            }
+        }
+    }
+    if names.is_empty() { "none" } else { std.text.join(names, ", ") }
+}
+
+/// One-line meaning of a report, or `""` when it is not one this tool understands.
+pub fn explain(report: [u8]) -> str {
+    let values: Vec<Value> = parse_values(report)
+    if !values.is_empty() {
+        let parts: Vec<str> = []
+        for v in values {
+            parts.push(describe(v))
+        }
+        return std.text.join(parts, ", ")
+    }
+    let output: Option<Output> = parse_output(report)
+    if output is .Some(active) {
+        return "output = ${output_name(active)}"
+    }
+    let ack: Option<Ack> = parse_ack(report)
+    if ack is .Some(a) {
+        return if a.ok() { "command ${hex2(a.command)} accepted" } else { "command ${hex2(a.command)} refused: ${status_text(a.status)}" }
+    }
+    let switch_mask: Option<u64> = parse_switch_state(report)
+    if switch_mask is .Some(mask) {
+        return "switch states = ${hex2(mask.to_u8())}"
+    }
+    let on: Option<u32> = parse_feature_state(report)
+    if on is .Some(mask) {
+        return "features on: ${feature_list(mask)}"
+    }
+    let supported: Option<u32> = parse_feature_support(report)
+    if supported is .Some(mask) {
+        return "features supported: ${feature_list(mask)}"
+    }
+    let filter: Option<u16> = parse_filter(report)
+    if filter is .Some(id) {
+        return "filter = ${filter_name(id)}"
+    }
+    let firmware: Option<str> = parse_firmware(report)
+    if firmware is .Some(text) {
+        return "firmware $text"
+    }
+    ""
+}

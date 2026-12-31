@@ -1,0 +1,290 @@
+/// Tests for the wire format. The frames are real reports captured from a Sound Blaster G8.
+namespace oca.proto
+
+priv fn frame(hex: str) -> Vec<u8> fails { std.Malformed } {
+    let report: Vec<u8> = std.enc.hex_decode_vec(hex)?
+    while report.len() < REPORT_LEN {
+        report.push(0u8)
+    }
+    report
+}
+
+priv fn close_to(a: f32, b: f32) -> bool {
+    std.f32.abs(a - b) < 0.0001f32
+}
+
+priv fn head(report: Vec<u8>, n: u64) -> str {
+    std.enc.hex_str(report.view_of()[0u64..n])
+}
+
+priv fn named(name: str) -> Param {
+    find_param(name) ?? Param { name: "missing", module: 0u8, id: 0u8, kind: .Number }
+}
+
+test "decodes a captured equalizer band report" {
+    let values: Vec<Value> = parse_values(frame("005a11080100960b00004040")?)
+    assert values.len() == 1u64
+    assert values[0u64].module == MOD_PLAYBACK
+    assert values[0u64].id == 0x0bu8
+    assert close_to(values[0u64].value, 3.0f32)
+}
+
+test "decodes captured negative and fractional values" {
+    let .Some(band) = value_of(frame("005a1108010096120000a0c0")?, MOD_PLAYBACK, 0x12u8) else { assert false; return }
+    assert close_to(band.value, -5.0f32)
+    let .Some(surround) = value_of(frame("005a1108010096018fc2f53d")?, MOD_PLAYBACK, 0x01u8) else { assert false; return }
+    assert close_to(surround.value, 0.12f32)
+    assert format_value(named("surround-level"), surround.value) == "12%"
+    let .Some(svm) = value_of(frame("005a110801009605a4703d3f")?, MOD_PLAYBACK, 0x05u8) else { assert false; return }
+    assert format_value(named("smart-volume-level"), svm.value) == "74%"
+}
+
+test "a zero value report has no float bytes set" {
+    let .Some(v) = value_of(frame("005a110801009618")?, MOD_PLAYBACK, 0x18u8) else { assert false; return }
+    assert format_value(named("bass"), v.value) == "off"
+}
+
+test "decodes the eight-value report sent when the output changes" {
+    let report: Vec<u8> = frame("005a1132080096000000803f96018fc2f53d96020000000096030000003f9604000000009605a4703d3f96060000000096070000803f")?
+    let values: Vec<Value> = parse_values(report)
+    assert values.len() == 8u64
+    assert values[1u64].id == 0x01u8 && close_to(values[1u64].value, 0.12f32)
+    assert values[7u64].id == 0x07u8 && close_to(values[7u64].value, 1.0f32)
+    let .Some(dialog) = value_of(report, MOD_PLAYBACK, 0x03u8) else { assert false; return }
+    assert close_to(dialog.value, 0.5f32)
+    assert value_of(report, MOD_PLAYBACK, 0x08u8) is .None
+}
+
+test "decodes a three-value report that mixes modules" {
+    let values: Vec<Value> = parse_values(frame("005a11140300952c00000000952da4703d3f970200000040")?)
+    assert values.len() == 3u64
+    assert values[0u64].module == MOD_MIC && values[0u64].id == 0x2cu8
+    assert values[2u64].module == MOD_DECODER && close_to(values[2u64].value, 2.0f32)
+}
+
+test "other and malformed reports carry no values" {
+    assert parse_values(frame("005a020a12")?).is_empty()
+    assert parse_values(frame("005a2c050104")?).is_empty()
+    assert parse_values([0u8, 0x5au8]).is_empty()
+    // The length byte must agree with the count.
+    assert parse_values(frame("005a11090100960b00004040")?).is_empty()
+    assert parse_values(frame("005a11020000")?).is_empty()
+}
+
+test "reads acknowledgements and refusals" {
+    let .Some(ok) = parse_ack(frame("005a020a12")?) else { assert false; return }
+    assert ok.command == CMD_SET && ok.ok()
+    let .Some(refused) = parse_ack(frame("005a020a3981")?) else { assert false; return }
+    assert refused.command == CMD_FEATURE && !refused.ok()
+    assert status_text(refused.status) == "not supported by this device"
+    assert parse_ack(frame("005a11080100960b00004040")?) is .None
+}
+
+test "decodes captured output reports" {
+    assert parse_output(frame("005a2c050102")?) == .Some(Output.Speakers)
+    assert parse_output(frame("005a2c050104")?) == .Some(Output.Headphones)
+    assert parse_output(frame("005a2c050108")?) is .None
+    assert parse_output(frame("005a2c0a0282020000000004")?) is .None
+    assert parse_output(frame("005a020a2c000002")?) is .None
+}
+
+test "builds output requests" {
+    assert head(output_request(), 6u64) == "005a2c010100"
+    assert head(output_select(.Speakers), 10u64) == "005a2c05000200000000"
+    assert head(output_select(.Headphones), 10u64) == "005a2c05000400000000"
+    assert output_request().len() == REPORT_LEN
+}
+
+test "output names round-trip" {
+    assert output_named("speakers") == .Some(Output.Speakers)
+    assert output_named(output_name(.Headphones)) == .Some(Output.Headphones)
+    assert output_named("hdmi") is .None
+    assert other_output(.Speakers) == Output.Headphones
+}
+
+test "decodes the captured switch list and states" {
+    let ids: Vec<u16> = parse_switch_support(frame("005a260a050003000100020011")?)
+    assert ids.len() == 3u64
+    assert ids[0u64] == 0x01u16 && ids[1u64] == 0x02u16 && ids[2u64] == 0x11u16
+    // Normal state: effects on, Scout Mode off, microphone effects on.
+    let .Some(normal) = parse_switch_state(frame("005a260b08ffff05")?) else { assert false; return }
+    assert switch_is_on(ids.view_of(), normal, .AcousticEngine) == .Some(true)
+    assert switch_is_on(ids.view_of(), normal, .ScoutMode) == .Some(false)
+    assert switch_is_on(ids.view_of(), normal, .CrystalVoice) == .Some(true)
+    // With Scout Mode on the device turns the playback effects off.
+    let .Some(scouting) = parse_switch_state(frame("005a260b08ffff06")?) else { assert false; return }
+    assert switch_is_on(ids.view_of(), scouting, .ScoutMode) == .Some(true)
+    assert switch_is_on(ids.view_of(), scouting, .AcousticEngine) == .Some(false)
+    assert switch_is_on([0x02u16], scouting, .CrystalVoice) is .None
+    assert parse_switch_state(frame("005a260a050003000100020011")?) is .None
+}
+
+test "builds switch requests" {
+    assert head(switch_support_request(), 5u64) == "005a260105"
+    assert head(switch_state_request(), 11u64) == "005a260708ffffffffffff"
+    assert head(switch_set(.ScoutMode, true), 9u64) == "005a26050702000100"
+    assert head(switch_set(.CrystalVoice, false), 9u64) == "005a26050711000000"
+    assert switch_named("scout-mode") == .Some(Switch.ScoutMode)
+    assert switch_named("nope") is .None
+}
+
+test "decodes captured feature masks" {
+    let .Some(supported) = parse_feature_support(frame("005a39090220640214")?) else { assert false; return }
+    assert supported == 0x14026420u32
+    assert feature_list(supported) == "direct-mode, speaker-virtualization, spdif-direct, indicator-leds-off, auto-standby, usb-audio-2, volume-sync"
+    let .Some(on) = parse_feature_state(frame("005a39050100400010")?) else { assert false; return }
+    assert on == 0x10004000u32
+    assert feature_list(on) == "indicator-leds-off, volume-sync"
+    assert feature_list(0u32) == "none"
+    assert parse_feature_state(frame("005a39090220640214")?) is .None
+    assert has_bit(on, 28u8) && !has_bit(on, 5u8) && !has_bit(on, 40u8)
+}
+
+test "builds feature requests" {
+    assert head(feature_support_request(), 5u64) == "005a390102"
+    assert head(feature_state_request(), 9u64) == "005a390501ffffffff"
+    assert head(feature_set(5u8, true), 7u64) == "005a3903000501"
+    let .Some(direct) = feature_named("direct-mode") else { assert false; return }
+    assert direct.bit == 5u8
+}
+
+test "decodes captured filter reports" {
+    let ids: Vec<u16> = parse_filter_support(frame("005a6c0e02058500010002000300040005")?)
+    assert ids.len() == 5u64 && ids[0u64] == 1u16 && ids[4u64] == 5u16
+    assert parse_filter(frame("005a6c030101")?) == .Some(1u16)
+    assert parse_filter(frame("005a6c0e02058500010002000300040005")?) is .None
+    assert filter_name(1u16) == "fast-minimum-phase"
+    assert filter_named("slow-linear-phase") == .Some(5u16)
+    assert filter_named("brick-wall") is .None
+    assert head(filter_set(2u16), 7u64) == "005a6c03000200"
+}
+
+test "decodes the captured mixer description" {
+    let kinds: Vec<u8> = parse_mixer_info(frame("005a211207070000c101c302c402c902cf01d001d101")?)
+    assert kinds.len() == 7u64
+    assert mixer_name(kinds[0u64]) == "speakers"
+    assert mixer_name(kinds[1u64]) == "mic"
+    assert mixer_name(kinds[3u64]) == "spdif-in"
+    assert mixer_name(kinds[4u64]) == "mic-monitor"
+    assert mixer_name(kinds[6u64]) == "spdif-in-monitor"
+    let ranges: Vec<MixerRange> = parse_mixer_ranges(frame("005a22330700000a0000000100010a0000000100020a0000000100030a0000000100040a0000000100050a0000000100060a0000000100")?)
+    assert ranges.len() == 7u64
+    assert ranges[6u64] == MixerRange { index: 6u8, max: 10u16, min: 0u16, step: 1u16 }
+    assert parse_mixer_level(frame("005a23040004")?) == .Some(MixerLevel { index: 0u8, level: 4u16 })
+    assert parse_mixer_level(frame("005a23040102")?) == .Some(MixerLevel { index: 1u8, level: 2u16 })
+    assert parse_mixer_mute(frame("005a24020401")?) == .Some(MixerMute { index: 4u8, muted: true })
+    assert parse_mixer_mute(frame("005a240201")?) == .Some(MixerMute { index: 1u8, muted: false })
+}
+
+test "builds mixer requests" {
+    assert head(mixer_info_request(), 4u64) == "005a2100"
+    assert head(mixer_range_request([0u8, 4u8]), 7u64) == "005a2203020004"
+    assert head(mixer_level_request(4u8), 6u64) == "005a23020104"
+    assert head(mixer_level_set(4u8, 5u16), 8u64) == "005a230400040500"
+    assert head(mixer_mute_set(4u8, false), 7u64) == "005a2403000400"
+}
+
+test "decodes captured device information" {
+    let .Some(id) = parse_identity(frame("005a0911009b3201021e04")?) else { assert false; return }
+    assert id.vendor == 0x041eu16 && id.product == 0x329bu16 && id.hardware_revision == 1u8
+    let .Some(mask) = parse_effects(frame("005a1008ef677400")?) else { assert false; return }
+    assert mask == 0x007467efu32
+    let groups: Vec<str> = effect_names(mask)
+    assert groups.len() == 16u64
+    assert groups[0u64] == "surround" && groups[15u64] == "dialog-plus-v2"
+    // Text replies start with the kind byte; a length byte may follow it.
+    assert parse_firmware(frame("005a0912020f312e322e3235303831392e30393033")?) == .Some("1.2.250819.0903")
+    assert parse_firmware(frame("005a091102312e322e3235303831392e30393033")?) == .Some("1.2.250819.0903")
+    assert parse_serial(frame("005a090503414231")?) == .Some("AB1")
+    assert parse_serial(frame("005a0912020f312e32")?) is .None
+    assert head(firmware_request(), 5u64) == "005a090102"
+    assert head(factory_reset_request(), 5u64) == "005a9b0101"
+}
+
+test "explains captured reports" {
+    assert explain(frame("005a1108010096080000003f")?) == "crystalizer-level = 50%"
+    assert explain(frame("005a1108010096120000a0c0")?) == "eq-4khz = -5.0 dB"
+    assert explain(frame("005a11080100950b0000c843")?) == "mic-voice-formant-1 = 400.00"
+    assert explain(frame("005a1108010096700000003f")?) == "96:70 = 0.50"
+    assert explain(frame("005a11140300952c00000000952da4703d3f970200000040")?) == "mic-smart-volume = off, mic-smart-volume-level = 74%, decoder-dynamic-range = normal"
+    assert explain(frame("005a2c050104")?) == "output = headphones"
+    assert explain(frame("005a020a12")?) == "command 12 accepted"
+    assert explain(frame("005a020a2981")?) == "command 29 refused: not supported by this device"
+    assert explain(frame("005a260b08ffff05")?) == "switch states = 05"
+    assert explain(frame("005a39050100400010")?) == "features on: indicator-leds-off, volume-sync"
+    assert explain(frame("005a6c030101")?) == "filter = fast-minimum-phase"
+    assert explain(frame("005a6e0201")?) == ""
+}
+
+test "builds get and set requests" {
+    let get: Vec<u8> = get_request(MOD_PLAYBACK, 0x08u8)
+    assert get.len() == REPORT_LEN
+    assert head(get, 8u64) == "005a110301960800"
+    let both: Vec<Param> = [named("surround"), named("surround-level")]
+    assert head(get_many_request(both.view_of()), 9u64) == "005a11050296009601"
+    let set: Vec<u8> = set_request(MOD_PLAYBACK, 0x08u8, 0.5f32)
+    assert set.len() == REPORT_LEN
+    assert head(set, 12u64) == "005a12070196080000003f00"
+    let negative: Vec<u8> = set_request(MOD_PLAYBACK, 0x12u8, -5.0f32)
+    assert std.enc.hex_str(negative.view_of()[7u64..11u64]) == "0000a0c0"
+    let one: Vec<u8> = set_request(MOD_MIC, 0x04u8, 1.0f32)
+    assert std.enc.hex_str(one.view_of()[7u64..11u64]) == "0000803f"
+}
+
+test "formats each kind" {
+    assert format_value(named("surround"), 1.0f32) == "on"
+    assert format_value(named("crystalizer-level"), 0.5f32) == "50%"
+    assert format_value(named("eq-250hz"), -2.0f32) == "-2.0 dB"
+    assert format_value(named("bass-crossover"), 80.0f32) == "80 Hz"
+    assert format_value(named("mic-noise-reduction-level"), 30.0f32) == "30"
+    assert format_value(named("smart-volume-mode"), 2.0f32) == "night"
+    assert format_value(named("decoder-dynamic-range"), 1.0f32) == "full"
+    assert format_value(named("decoder-dynamic-range"), 9.0f32) == "9.00"
+    assert format_value(named("mic-voice-pitch"), 0.65f32) == "0.65"
+}
+
+test "parses what a person types" {
+    assert close_to(parse_text(named("surround"), "on")?, 1.0f32)
+    assert close_to(parse_text(named("surround"), "off")?, 0.0f32)
+    assert close_to(parse_text(named("bass-level"), "60")?, 0.6f32)
+    assert close_to(parse_text(named("bass-level"), "60%")?, 0.6f32)
+    assert close_to(parse_text(named("eq-4khz"), "-5")?, -5.0f32)
+    assert close_to(parse_text(named("bass-crossover"), "80")?, 80.0f32)
+    assert close_to(parse_text(named("mic-noise-reduction-level"), "30")?, 30.0f32)
+    assert close_to(parse_text(named("smart-volume-mode"), "loud")?, 1.0f32)
+    assert close_to(parse_text(named("decoder-dynamic-range"), "night")?, 3.0f32)
+}
+
+test "rejects out-of-range and malformed input" {
+    assert (try parse_text(named("eq-4khz"), "13")) is .Err(_)
+    assert (try parse_text(named("bass-level"), "101")) is .Err(_)
+    assert (try parse_text(named("bass-level"), "-1")) is .Err(_)
+    assert (try parse_text(named("surround"), "maybe")) is .Err(_)
+    assert (try parse_text(named("bass-level"), "abc")) is .Err(_)
+    assert (try parse_text(named("mic-voice-pitch"), "1")) is .Err(_)
+    assert (try parse_text(named("smart-volume-mode"), "quiet")) is .Err(_)
+    assert (try parse_text(named("mic-noise-reduction-level"), "200")) is .Err(_)
+}
+
+test "stored values are range-checked before they are written back" {
+    assert in_range(named("eq-4khz"), -12.0f32)
+    assert !in_range(named("eq-4khz"), 40.0f32)
+    assert !in_range(named("surround-level"), std.f32.NAN)
+    assert in_range(named("mic-voice-formant-2"), 1428.0f32)
+    assert !in_range(named("decoder-dynamic-range"), 0.0f32)
+}
+
+test "every parameter name and address is unique" {
+    let all: Vec<Param> = params()
+    assert all.len() == 48u64
+    for candidate in all {
+        let .Some(by_name) = find_param(candidate.name) else { assert false; return }
+        assert by_name.module == candidate.module && by_name.id == candidate.id
+        let .Some(by_address) = param_at(candidate.module, candidate.id) else { assert false; return }
+        assert by_address.name == candidate.name
+    }
+    assert find_param("no-such-thing") is .None
+    assert named("eq-16khz").id == 0x14u8
+    assert named("mic-eq-4khz").id == 0x1bu8
+    assert named("mic-voice-contour").id == 0x12u8
+}

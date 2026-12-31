@@ -1,0 +1,439 @@
+/// How the window looks: its colours and type, and the controls the pages are built from.
+namespace oca.gui
+
+pub const START_W: f32 = 1200.0
+pub const START_H: f32 = 820.0
+pub const MIN_W: f32 = 1080.0
+pub const MIN_H: f32 = 700.0
+
+/// Width of the navigation at the left.
+priv const SIDE_W: f32 = 216.0
+/// Space around a page.
+priv const PAGE_PAD: f32 = 28.0
+/// Width of a list of presets.
+priv const LIST_W: f32 = 252.0
+/// Space between the parts of a page.
+priv const GAP: f32 = 16.0
+/// Space inside a card.
+priv const CARD_PAD: f32 = 18.0
+priv const THUMB: f32 = 18.0
+priv const SWITCH_W: f32 = 42.0
+priv const SWITCH_H: f32 = 24.0
+
+/// The window's colours.
+pub struct Look {
+    /// Behind everything.
+    bg: ui.Color,
+    /// The navigation.
+    side: ui.Color,
+    card: ui.Color,
+    /// What sits on a card: text boxes, list rows under the pointer, quiet buttons.
+    raised: ui.Color,
+    /// Hairlines.
+    line: ui.Color,
+    text: ui.Color,
+    muted: ui.Color,
+    faint: ui.Color,
+    /// What is on, chosen or filled. `glow` is its second colour, for gradients.
+    accent: ui.Color,
+    glow: ui.Color,
+    /// Text on the accent.
+    on_accent: ui.Color,
+    danger: ui.Color,
+    /// Empty slider tracks and switches that are off.
+    track: ui.Color,
+    knob: ui.Color,
+}
+
+priv fn look() -> Look {
+    Look {
+        bg: ui.Color.from_rgb(0x0b0d12u32, 1.0),
+        side: ui.Color.from_rgb(0x0f1218u32, 1.0),
+        card: ui.Color.from_rgb(0x151921u32, 1.0),
+        raised: ui.Color.from_rgb(0x1d222du32, 1.0),
+        line: ui.Color.from_rgb(0xffffffu32, 0.07),
+        text: ui.Color.from_rgb(0xeef1f6u32, 1.0),
+        muted: ui.Color.from_rgb(0x9aa3b2u32, 1.0),
+        faint: ui.Color.from_rgb(0x6b7482u32, 1.0),
+        accent: ui.Color.from_rgb(0x35e0b0u32, 1.0),
+        glow: ui.Color.from_rgb(0x4cc9f0u32, 1.0),
+        on_accent: ui.Color.from_rgb(0x04231bu32, 1.0),
+        danger: ui.Color.from_rgb(0xff6b7au32, 1.0),
+        track: ui.Color.from_rgb(0xffffffu32, 0.10),
+        knob: ui.Color.from_rgb(0xffffffu32, 1.0),
+    }
+}
+
+/// The width a page has for its content.
+priv fn page_w(app: App) -> f32 {
+    let w: f32 = (if app.width < MIN_W { MIN_W } else { app.width }) - SIDE_W - PAGE_PAD * 2.0
+    std.f32.floor(w)
+}
+
+/// The width left beside a list of presets.
+priv fn beside_list_w(app: App) -> f32 {
+    page_w(app) - LIST_W - GAP
+}
+
+// ---------------------------------------------------------------------------------------------
+// Type
+
+priv fn type_of(mut v: ui.View<Msg>, size: f32, face: u8, color: ui.Color) -> ui.StyleId {
+    v.style(ui.Style.plain().with_font(ui.Font.sized(size, face)).with_color(color))
+}
+
+/// The name of a page.
+priv fn page_title(mut v: ui.View<Msg>, key: str, text: str) {
+    let st: ui.StyleId = type_of(mut v, 24.0, ui.FACE_SEMIBOLD, look().text)
+    v.text(key, text, st)
+}
+
+/// The name of a card or of a setting that stands on its own.
+priv fn title(mut v: ui.View<Msg>, key: str, text: str) {
+    let st: ui.StyleId = type_of(mut v, 14.5, ui.FACE_SEMIBOLD, look().text)
+    v.text(key, text, st)
+}
+
+/// A small heading in capitals above a group.
+priv fn overline(mut v: ui.View<Msg>, key: str, text: str) {
+    let st: ui.StyleId = v.style(ui.Style.plain().with_font(ui.Font { size_pt: 10.5, face: ui.FACE_SEMIBOLD, explicit_face: true, letter_spacing: 0.9 }).with_color(look().faint))
+    v.text(key, std.text.upper(text), st)
+}
+
+priv fn body(mut v: ui.View<Msg>, key: str, text: str) {
+    let st: ui.StyleId = type_of(mut v, 13.0, ui.FACE_REGULAR, look().text)
+    v.text(key, text, st)
+}
+
+/// An explanation under or beside something.
+priv fn note(mut v: ui.View<Msg>, key: str, text: str) {
+    let st: ui.StyleId = v.style(ui.Style.plain().with_font(ui.Font { size_pt: 12.0, line_height: 17.0 }).with_color(look().muted))
+    v.text(key, text, st)
+}
+
+/// A number that changes, in digits of equal width so it does not jitter, right-aligned in `w`.
+priv fn reading(mut v: ui.View<Msg>, key: str, text: str, w: f32, size: f32, color: ui.Color) {
+    let st: ui.StyleId = v.style(ui.Style { font: ui.Font { size_pt: size, face: ui.FACE_MEDIUM, explicit_face: true, tabular_digits: true, align: .Right }, color: .Some(color), text_align: .Some(.Right) })
+    v.text_box(key, text, .Fixed { pt: w }, .Hug, st)
+}
+
+priv fn icon(mut v: ui.View<Msg>, key: str, symbol: str, size: f32, color: ui.Color) {
+    v.system_symbol(key, symbol, size + 6.0, size, 1u8, .Color { color })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Containers
+
+priv fn card(mut v: ui.View<Msg>, key: str, body: |mut ui.View<Msg>| -> ()) {
+    let k: Look = look()
+    let st: ui.StyleId = v.style(ui.Style { bg: .Some(k.card), radius: 14.0, squircle: true, border_w: 1.0, border: .Some(k.line), pad: ui.Insets.all(CARD_PAD) })
+    v.col(key, ui.Box { gap: 14.0, style: st }) { mut v =>
+        body(mut v)
+    }
+}
+
+/// A card of a set width, for rows and grids of cards. Dimmed when what it holds is `off`.
+priv fn tile(mut v: ui.View<Msg>, key: str, w: f32, off: bool, body: |mut ui.View<Msg>| -> ()) {
+    tile_tall(mut v, key, w, 0.0, off, body)
+}
+
+/// A `tile` that is at least `min_h` high, so that a row of them lines up.
+priv fn tile_tall(mut v: ui.View<Msg>, key: str, w: f32, min_h: f32, off: bool, body: |mut ui.View<Msg>| -> ()) {
+    let k: Look = look()
+    let st: ui.StyleId = v.style(ui.Style { bg: .Some(if off { ui.Color.mix_srgb(k.card, k.bg, 0.45) } else { k.card }), radius: 14.0, squircle: true, border_w: 1.0, border: .Some(k.line), pad: ui.Insets.all(CARD_PAD) })
+    v.col(key, ui.Box { w: .Fixed { pt: w }, min_h, gap: 12.0, style: st }) { mut v =>
+        body(mut v)
+    }
+}
+
+/// A hairline across.
+priv fn rule(mut v: ui.View<Msg>, key: str) {
+    let st: ui.StyleId = v.style(ui.Style { bg: .Some(look().line) })
+    v.col(key, ui.Box { h: .Fixed { pt: 1.0 }, style: st }) { mut _v => }
+}
+
+/// A small rounded label, such as the state of the connection.
+priv fn chip(mut v: ui.View<Msg>, key: str, text: str, color: ui.Color) {
+    let plate: ui.StyleId = v.style(ui.Style { bg: .Some(color.with_alpha(0.14)), corners: .Capsule, pad: ui.Insets.xy(9.0, 4.0) })
+    v.row(key, ui.Box { w: .Hug, style: plate }) { mut v =>
+        let words: ui.StyleId = type_of(mut v, 11.0, ui.FACE_MEDIUM, color)
+        v.text("words", text, words)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Controls
+
+/// An on/off switch on its own, for rows that carry their own words. `label` is what a screen
+/// reader calls it.
+priv fn toggle(mut v: ui.View<Msg>, key: str, label: str, on: bool, move msg: Msg) {
+    let k: Look = look()
+    v.stack(key, ui.Box { w: .Fixed { pt: SWITCH_W }, h: .Fixed { pt: SWITCH_H } }) { mut v =>
+        let owner: ui.Id = v.scope_id().child("action")
+        let hit: ui.StyleId = v.style(ui.Style { bg: .Some(ui.Color.clear()), corners: .Capsule })
+        v.button_box("action", "", .Fill, .Fill, hit, move msg)
+        v.describe_label(label)
+        v.describe_switch(on)
+        let room: f32 = SWITCH_W - THUMB - 6.0
+        let track: ui.StyleId = v.style(ui.Style {
+            corners: .Capsule,
+            bg: .Some(if on { k.accent } else { k.track }),
+            gradient: if on { .Some(ui.Gradient { from: k.accent, to: k.glow }) } else { .None },
+            pad: ui.Insets { left: if on { 3.0 + room } else { 3.0 }, top: 3.0, right: if on { 3.0 } else { 3.0 + room }, bottom: 3.0 },
+            focus_for: owner,
+        })
+        v.row("track", ui.Box { w: .Fill, h: .Fill, style: track }) { mut v =>
+            v.decorative()
+            let thumb: ui.StyleId = v.style(ui.Style { corners: .Circle, bg: .Some(if on { k.knob } else { k.muted }), shadow_blur: 3.0, shadow_dy: 1.0, shadow_alpha: 0.30 })
+            v.col("thumb", ui.Box { w: .Fixed { pt: THUMB }, h: .Fixed { pt: THUMB }, style: thumb }) { mut _v => }
+        }
+    }
+}
+
+/// A slider across. `spec.width` is its whole width; `quiet` draws it without colour, for
+/// something that is switched off.
+priv fn slider(mut v: ui.View<Msg>, key: str, label: str, value: f32, spec: ui.kit.SliderSpec, quiet: bool, on_change: |f32| -> Msg) {
+    let k: Look = look()
+    let ratio: f32 = ui.kit.slider_ratio(value, spec)
+    let travel: f32 = spec.width - THUMB
+    let thumb_x: f32 = travel * ratio
+    v.stack(key, ui.Box { w: .Fixed { pt: spec.width }, h: .Fixed { pt: 26.0 } }) { mut v =>
+        let owner: ui.Id = v.scope_id().child("action")
+        let hit: ui.StyleId = v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
+        let more: Msg = on_change(ui.kit.slider_step_by(value, 1, spec))
+        let less: Msg = on_change(ui.kit.slider_step_by(value, -1, spec))
+        v.button_box("action", "", .Fill, .Fill, hit, more.clone())
+        v.describe_label(label)
+        v.describe_u64(0u8, std.f32.round(ratio * 100.0).to_u64())
+        v.on_drag(|ev: ui.DragEvent| -> Option<Msg> {
+            if ev.kind is .Cancel {
+                return .None
+            }
+            let span: f32 = ev.rect.w - THUMB
+            let r: f32 = if span > 0.0 { (ev.x - ev.rect.x - THUMB * 0.5) / span } else { 0.0 }
+            let next: f32 = ui.kit.slider_from_ratio(r, spec)
+            if next == value { .None } else { .Some(on_change(next)) }
+        })
+        v.on_key(.Left, ui.Mods {}, less.clone())
+        v.on_key(.Down, ui.Mods {}, move less)
+        v.on_key(.Right, ui.Mods {}, more.clone())
+        v.on_key(.Up, ui.Mods {}, move more)
+        v.on_key(.Home, ui.Mods {}, on_change(ui.kit.slider_from_ratio(0.0, spec)))
+        v.on_key(.End, ui.Mods {}, on_change(ui.kit.slider_from_ratio(1.0, spec)))
+        v.stack("visual", ui.Box.fill()) { mut v =>
+            v.decorative()
+            v.row("line", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
+                let track: ui.StyleId = v.style(ui.Style { corners: .Capsule, bg: .Some(k.track), clip_children: true })
+                v.row("track", ui.Box { w: .Fill, h: .Fixed { pt: 6.0 }, style: track }) { mut v =>
+                    let fill: ui.StyleId = v.style(ui.Style {
+                        corners: .Capsule,
+                        bg: .Some(if quiet { k.faint } else { k.accent }),
+                        gradient: if quiet { .None } else { .Some(ui.Gradient { from: k.accent, to: k.glow }) },
+                        opacity: if ratio > 0.0 { 1.0 } else { 0.0 },
+                    })
+                    v.col("fill", ui.Box { w: .Fixed { pt: thumb_x + THUMB * 0.5 }, h: .Fill, style: fill }) { mut _v => }
+                }
+            }
+            let place: ui.StyleId = v.style(ui.Style { pad: ui.Insets { left: thumb_x, top: 0.0, right: travel - thumb_x, bottom: 0.0 } })
+            v.row("place", ui.Box { w: .Fill, h: .Fill, align: .Center, style: place }) { mut v =>
+                let thumb: ui.StyleId = v.style(ui.Style { corners: .Circle, bg: .Some(if quiet { k.muted } else { k.knob }), shadow_blur: 4.0, shadow_dy: 1.0, shadow_alpha: 0.35, focus_for: owner })
+                v.col("thumb", ui.Box { w: .Fixed { pt: THUMB }, h: .Fixed { pt: THUMB }, style: thumb }) { mut _v => }
+            }
+        }
+    }
+}
+
+/// How far down a vertical slider of height `h` the middle of its thumb sits for `ratio`,
+/// where 1.0 is the top of its travel.
+pub fn thumb_y(ratio: f32, h: f32) -> f32 {
+    let r: f32 = if ratio < 0.0 { 0.0 } else if ratio > 1.0 { 1.0 } else { ratio }
+    THUMB * 0.5 + (1.0 - r) * (h - THUMB)
+}
+
+/// A slider up and down, `w` wide and `h` high, with its thumb in the middle of its width.
+/// The part between the thumb and `rest` (a value, usually zero) is coloured.
+priv fn vslider(mut v: ui.View<Msg>, key: str, label: str, value: f32, rest: f32, spec: ui.kit.SliderSpec, w: f32, h: f32, quiet: bool, on_change: |f32| -> Msg) {
+    let k: Look = look()
+    let at: f32 = thumb_y(ui.kit.slider_ratio(value, spec), h)
+    let home: f32 = thumb_y(ui.kit.slider_ratio(rest, spec), h)
+    v.stack(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h } }) { mut v =>
+        let owner: ui.Id = v.scope_id().child("action")
+        let hit: ui.StyleId = v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.zero() })
+        let more: Msg = on_change(ui.kit.slider_step_by(value, 1, spec))
+        let less: Msg = on_change(ui.kit.slider_step_by(value, -1, spec))
+        v.button_box("action", "", .Fill, .Fill, hit, more.clone())
+        v.describe_label(label)
+        v.describe_u64(0u8, std.f32.round(ui.kit.slider_ratio(value, spec) * 100.0).to_u64())
+        v.on_drag(|ev: ui.DragEvent| -> Option<Msg> {
+            if ev.kind is .Cancel {
+                return .None
+            }
+            let span: f32 = ev.rect.h - THUMB
+            let r: f32 = if span > 0.0 { 1.0 - (ev.y - ev.rect.y - THUMB * 0.5) / span } else { 0.0 }
+            let next: f32 = ui.kit.slider_from_ratio(r, spec)
+            if next == value { .None } else { .Some(on_change(next)) }
+        })
+        v.on_key(.Down, ui.Mods {}, less.clone())
+        v.on_key(.Left, ui.Mods {}, move less)
+        v.on_key(.Up, ui.Mods {}, more.clone())
+        v.on_key(.Right, ui.Mods {}, move more)
+        v.on_key(.Home, ui.Mods {}, on_change(ui.kit.slider_from_ratio(0.0, spec)))
+        v.on_key(.End, ui.Mods {}, on_change(ui.kit.slider_from_ratio(1.0, spec)))
+        v.stack("visual", ui.Box.fill()) { mut v =>
+            v.decorative()
+            let groove: ui.StyleId = v.style(ui.Style { pad: ui.Insets { left: (w - 2.0) * 0.5, top: THUMB * 0.5, right: (w - 2.0) * 0.5, bottom: THUMB * 0.5 } })
+            v.col("groove", ui.Box { w: .Fill, h: .Fill, style: groove }) { mut v =>
+                let track: ui.StyleId = v.style(ui.Style { corners: .Capsule, bg: .Some(k.text.with_alpha(0.07)) })
+                v.col("track", ui.Box { w: .Fill, h: .Fill, style: track }) { mut _v => }
+            }
+            let top: f32 = if at < home { at } else { home }
+            let reach: f32 = std.f32.abs(at - home)
+            let span: ui.StyleId = v.style(ui.Style { pad: ui.Insets { left: (w - 3.0) * 0.5, top, right: (w - 3.0) * 0.5, bottom: h - top - reach } })
+            v.col("span", ui.Box { w: .Fill, h: .Fill, style: span }) { mut v =>
+                let fill: ui.StyleId = v.style(ui.Style { corners: .Capsule, bg: .Some(if quiet { k.faint } else { k.accent }), opacity: if reach > 0.5 { 1.0 } else { 0.0 } })
+                v.col("fill", ui.Box { w: .Fill, h: .Fill, style: fill }) { mut _v => }
+            }
+            let place: ui.StyleId = v.style(ui.Style { pad: ui.Insets { left: (w - THUMB) * 0.5, top: at - THUMB * 0.5, right: (w - THUMB) * 0.5, bottom: h - at - THUMB * 0.5 } })
+            v.col("place", ui.Box { w: .Fill, h: .Fill, style: place }) { mut v =>
+                let thumb: ui.StyleId = v.style(ui.Style { corners: .Circle, bg: .Some(if quiet { k.muted } else { k.knob }), border_w: 3.0, border: .Some(if quiet { k.faint } else { k.accent }), shadow_blur: 5.0, shadow_dy: 1.0, shadow_alpha: 0.40, focus_for: owner })
+                v.col("thumb", ui.Box { w: .Fill, h: .Fill, style: thumb }) { mut _v => }
+            }
+        }
+    }
+}
+
+@derive(Copy)
+pub enum Tone { Primary, Soft, Ghost, Danger }
+
+priv fn button(mut v: ui.View<Msg>, key: str, label: str, tone: Tone, move msg: Msg) {
+    let k: Look = look()
+    let font: ui.Font = ui.Font { size_pt: 12.5, face: ui.FACE_MEDIUM, explicit_face: true }
+    let st: ui.StyleId = match tone {
+        .Primary => v.style(ui.Style { pad: ui.Insets.xy(14.0, 8.0), radius: 9.0, font, bg: .Some(k.accent), gradient: .Some(ui.Gradient { from: k.accent, to: k.glow }), color: .Some(k.on_accent), hover_opacity: .Some(0.90), pressed_opacity: .Some(0.78) }),
+        .Soft => v.style(ui.Style { pad: ui.Insets.xy(14.0, 8.0), radius: 9.0, font, bg: .Some(k.raised), hover_bg: .Some(ui.Color.over_srgb(k.raised, k.text, 0.08)), pressed_bg: .Some(ui.Color.over_srgb(k.raised, k.text, 0.16)), border_w: 1.0, border: .Some(k.line), color: .Some(k.text) }),
+        .Ghost => v.style(ui.Style { pad: ui.Insets.xy(10.0, 6.0), radius: 8.0, font, bg: .Some(ui.Color.clear()), hover_bg: .Some(k.text.with_alpha(0.07)), pressed_bg: .Some(k.text.with_alpha(0.13)), color: .Some(k.muted), hover_color: .Some(k.text) }),
+        .Danger => v.style(ui.Style { pad: ui.Insets.xy(14.0, 8.0), radius: 9.0, font, bg: .Some(k.danger.with_alpha(0.16)), hover_bg: .Some(k.danger.with_alpha(0.26)), pressed_bg: .Some(k.danger.with_alpha(0.36)), border_w: 1.0, border: .Some(k.danger.with_alpha(0.45)), color: .Some(k.danger) }),
+    }
+    v.button_box(key, label, .Hug, .Hug, st, move msg)
+}
+
+/// A round button holding only a symbol. `label` is what a screen reader calls it; `lit`
+/// colours it, for a state that is on.
+priv fn icon_button(mut v: ui.View<Msg>, key: str, symbol: str, label: str, lit: bool, color: ui.Color, move msg: Msg) {
+    let k: Look = look()
+    v.stack(key, ui.Box { w: .Fixed { pt: 34.0 }, h: .Fixed { pt: 34.0 } }) { mut v =>
+        let hit: ui.StyleId = v.style(ui.Style { corners: .Circle, bg: .Some(if lit { color.with_alpha(0.16) } else { k.text.with_alpha(0.05) }), hover_bg: .Some(if lit { color.with_alpha(0.26) } else { k.text.with_alpha(0.11) }), pressed_bg: .Some(k.text.with_alpha(0.18)) })
+        v.button_box("action", "", .Fill, .Fill, hit, move msg)
+        v.describe_label(label)
+        v.row("symbol", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.decorative()
+            icon(mut v, "glyph", symbol, 15.0, if lit { color } else { k.muted })
+        }
+    }
+}
+
+/// A row of choices of which one is chosen, `w` wide in all.
+priv fn segmented(mut v: ui.View<Msg>, key: str, labels: [str], chosen: u64, w: f32, pick: |u64| -> Msg) {
+    let k: Look = look()
+    let shell: ui.StyleId = v.style(ui.Style { bg: .Some(k.bg), radius: 10.0, border_w: 1.0, border: .Some(k.line), pad: ui.Insets.all(3.0) })
+    let n: u64 = if labels.len() == 0u64 { 1u64 } else { labels.len() }
+    let each: f32 = std.f32.floor((w - 6.0) / n.to_f32())
+    v.row(key, ui.Box { w: .Fixed { pt: each * n.to_f32() + 6.0 }, style: shell }) { mut v =>
+        for i in 0..labels.len() {
+            let font: ui.Font = ui.Font { size_pt: 12.5, face: ui.FACE_MEDIUM, explicit_face: true, align: .Center }
+            let st: ui.StyleId = if i == chosen {
+                v.style(ui.Style { pad: ui.Insets.xy(4.0, 7.0), radius: 8.0, font, text_align: .Some(.Center), bg: .Some(k.raised), color: .Some(k.text), shadow_blur: 3.0, shadow_dy: 1.0, shadow_alpha: 0.25 })
+            } else {
+                v.style(ui.Style { pad: ui.Insets.xy(4.0, 7.0), radius: 8.0, font, text_align: .Some(.Center), bg: .Some(ui.Color.clear()), hover_bg: .Some(k.text.with_alpha(0.05)), color: .Some(k.muted), hover_color: .Some(k.text) })
+            }
+            v.col_ix(i, ui.Box { w: .Fixed { pt: each } }) { mut v =>
+                v.button_box("item", labels[i], .Fill, .Hug, st, pick(i))
+            }
+        }
+    }
+}
+
+/// A box to type in.
+priv fn text_box(mut v: ui.View<Msg>, key: str, hint: str, value: str, send: |move str| -> Msg) {
+    let k: Look = look()
+    let st: ui.StyleId = v.style(ui.Style { pad: ui.Insets.xy(10.0, 7.0), radius: 9.0, bg: .Some(k.bg), color: .Some(k.text), caret_ink: .Some(k.accent), border_w: 1.0, border: .Some(k.line), font: ui.Font { size_pt: 12.5 } })
+    v.field(key, hint, value, ui.FieldSpec { h: .Fixed { pt: 34.0 }, style: st }, send)
+}
+
+/// One line of a list to pick from. `chosen` marks the line that is in use.
+priv fn pick_row(mut v: ui.View<Msg>, ix: u64, label: str, chosen: bool, move msg: Msg) {
+    let k: Look = look()
+    let st: ui.StyleId = if chosen {
+        v.style(ui.Style { pad: ui.Insets.xy(10.0, 7.0), radius: 8.0, bg: .Some(k.accent.with_alpha(0.14)), hover_bg: .Some(k.accent.with_alpha(0.20)), pressed_bg: .Some(k.accent.with_alpha(0.26)) })
+    } else {
+        v.style(ui.Style { pad: ui.Insets.xy(10.0, 7.0), radius: 8.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(k.text.with_alpha(0.05)), pressed_bg: .Some(k.text.with_alpha(0.10)) })
+    }
+    v.row_ix(ix, ui.Box { gap: 8.0, align: .Center, style: st }) { mut v =>
+        v.on_click(move msg)
+        let words: ui.StyleId = type_of(mut v, 13.0, if chosen { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }, if chosen { k.accent } else { k.text })
+        v.text_box("label", label, .Fill, .Hug, words)
+        if chosen {
+            icon(mut v, "mark", "checkmark", 11.0, k.accent)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Drawings
+
+priv fn pen(width: f32, ink: ui.Color) -> ui.canvas.StrokeStyle {
+    ui.canvas.StrokeStyle { width, ink, caps: ui.CAP_ROUND }
+}
+
+/// The mark of the program: five bars of a sound wave.
+priv fn mark_drawing(mut v: ui.View<Msg>, key: str, size: f32) {
+    let k: Look = look()
+    v.canvas(key, ui.Size { w: size, h: size }) { mut c, _t =>
+        let heights: Vec<f32> = [0.34, 0.72, 1.0, 0.58, 0.28]
+        let step: f32 = size / 5.0
+        for i in 0..heights.len() {
+            let x: f32 = step * (i.to_f32() + 0.5)
+            let half: f32 = size * heights[i] * 0.42
+            let ink: ui.Color = ui.Color.mix_srgb(k.accent, k.glow, i.to_f32() / 4.0)
+            c.line(ui.canvas.Pt.new(x, size * 0.5 - half), ui.canvas.Pt.new(x, size * 0.5 + half), pen(size * 0.11, ink))
+        }
+    }
+}
+
+/// A pair of headphones, for which Windows has no symbol.
+priv fn headphones_drawing(mut v: ui.View<Msg>, key: str, size: f32, ink: ui.Color) {
+    v.canvas(key, ui.Size { w: size, h: size }) { mut c, _t =>
+        let mid: f32 = size * 0.5
+        let r: f32 = size * 0.34
+        let line: f32 = size * 0.095
+        // The band over the head, then an ear cup at each end of it.
+        c.arc(ui.canvas.Pt.new(mid, size * 0.54), r, 3.14159, 6.28318, pen(line, ink))
+        c.line(ui.canvas.Pt.new(mid - r, size * 0.58), ui.canvas.Pt.new(mid - r, size * 0.80), pen(line * 2.1, ink))
+        c.line(ui.canvas.Pt.new(mid + r, size * 0.58), ui.canvas.Pt.new(mid + r, size * 0.80), pen(line * 2.1, ink))
+    }
+}
+
+/// A point on the curve drawn through the equalizer's thumbs: the curve between `p1` and `p2`
+/// at `t` (0.0 to 1.0), bent so that it also runs smoothly on to the neighbours `p0` and `p3`.
+pub fn curve_at(p0: f32, p1: f32, p2: f32, p3: f32, t: f32) -> f32 {
+    let c1: f32 = p1 + (p2 - p0) / 6.0
+    let c2: f32 = p2 - (p3 - p1) / 6.0
+    let u: f32 = 1.0 - t
+    u * u * u * p1 + 3.0 * u * u * t * c1 + 3.0 * u * t * t * c2 + t * t * t * p2
+}
+
+test "the equalizer curve passes through its points" {
+    assert curve_at(0.0, 10.0, 20.0, 30.0, 0.0) == 10.0
+    assert curve_at(0.0, 10.0, 20.0, 30.0, 1.0) == 20.0
+    // Evenly rising points give a straight line.
+    assert std.f32.abs(curve_at(0.0, 10.0, 20.0, 30.0, 0.5) - 15.0) < 0.001
+    // A flat run stays flat.
+    assert curve_at(5.0, 5.0, 5.0, 5.0, 0.3) == 5.0
+}
+
+test "vertical sliders put their thumb inside their height" {
+    assert thumb_y(1.0, 200.0) == 9.0
+    assert thumb_y(0.0, 200.0) == 191.0
+    assert thumb_y(0.5, 200.0) == 100.0
+    assert thumb_y(7.0, 200.0) == 9.0
+}

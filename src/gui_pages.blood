@@ -1,0 +1,865 @@
+/// The window's frame (navigation, heading, volume bar) and its six pages.
+namespace oca.gui
+
+/// Height of the microphone equalizer's sliders. The playback equalizer's grow with the window.
+priv const EQ_H: f32 = 200.0
+/// Height of the cards for Bass and Smart Volume, which hold a second control.
+priv const DEEP_TILE_H: f32 = 226.0
+/// Height of the cards that hold a symbol, a switch and two lines of words.
+priv const SWITCH_TILE_H: f32 = 142.0
+/// Room kept free at the right of a scrolling column for its scroll bar.
+priv const SCROLL_ROOM: f32 = 10.0
+
+priv fn draw(app: App, mut v: ui.View<Msg>) {
+    let k: Look = look()
+    let root: ui.StyleId = v.style(ui.Style { bg: .Some(k.bg) })
+    v.row("root", ui.Box { h: .Fill, style: root }) { mut v =>
+        sidebar(app, mut v)
+        let edge: ui.StyleId = v.style(ui.Style { bg: .Some(k.line) })
+        v.col("edge", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: edge }) { mut _v => }
+        v.col("main", ui.Box { h: .Fill }) { mut v =>
+            if app.connected {
+                header(app, mut v)
+                v.col("page", ui.Box { h: .Fill, pad: ui.Insets { left: PAGE_PAD, top: 0.0, right: PAGE_PAD - SCROLL_ROOM, bottom: 0.0 } }) { mut v =>
+                    match app.tab {
+                        0u64 => sound_page(app, mut v),
+                        1u64 => equalizer_page(app, mut v),
+                        2u64 => microphone_page(app, mut v),
+                        3u64 => mixer_page(app, mut v),
+                        4u64 => device_page(app, mut v),
+                        _ => profiles_page(app, mut v),
+                    }
+                }
+                dock(app, mut v)
+            } else {
+                waiting(app, mut v)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The frame
+
+priv fn sidebar(app: App, mut v: ui.View<Msg>) {
+    let k: Look = look()
+    let st: ui.StyleId = v.style(ui.Style { bg: .Some(k.side), pad: ui.Insets { left: 14.0, top: 24.0, right: 14.0, bottom: 16.0 } })
+    v.col("side", ui.Box { w: .Fixed { pt: SIDE_W }, h: .Fill, gap: 3.0, style: st }) { mut v =>
+        v.row("brand", ui.Box { gap: 11.0, align: .Center, pad: ui.Insets { left: 8.0, top: 0.0, right: 0.0, bottom: 22.0 } }) { mut v =>
+            mark_drawing(mut v, "mark", 28.0)
+            v.col("words", ui.Box { gap: 2.0 }) { mut v =>
+                let name: ui.StyleId = type_of(mut v, 16.0, ui.FACE_SEMIBOLD, k.text)
+                v.text("name", "oca", name)
+                let sub: ui.StyleId = type_of(mut v, 11.0, ui.FACE_REGULAR, k.faint)
+                v.text("sub", "open sound control", sub)
+            }
+        }
+        nav_item(app, mut v, 0u64, "waveform", "Sound")
+        nav_item(app, mut v, 1u64, "slider.horizontal.3", "Equalizer")
+        nav_item(app, mut v, 2u64, "mic", "Microphone")
+        nav_item(app, mut v, 3u64, "speaker.wave.2", "Mixer")
+        nav_item(app, mut v, 4u64, "gearshape", "Device")
+        nav_item(app, mut v, 5u64, "star", "Profiles")
+        v.spacer("push", .Fill, .Fill)
+        let plate: ui.StyleId = v.style(ui.Style { bg: .Some(k.card), radius: 12.0, squircle: true, border_w: 1.0, border: .Some(k.line), pad: ui.Insets.all(12.0) })
+        v.col("device", ui.Box { gap: 6.0, style: plate }) { mut v =>
+            v.row("state", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                let dot: ui.StyleId = v.style(ui.Style { corners: .Circle, bg: .Some(if app.connected { k.accent } else { k.danger }) })
+                v.col("dot", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 }, style: dot }) { mut _v => }
+                let words: ui.StyleId = type_of(mut v, 12.5, ui.FACE_MEDIUM, k.text)
+                v.text("words", if app.connected { "Connected" } else { "Not connected" }, words)
+            }
+            let model: ui.StyleId = type_of(mut v, 12.0, ui.FACE_REGULAR, k.muted)
+            v.text("model", app.model, model)
+            if app.connected {
+                let fw: ui.StyleId = type_of(mut v, 11.0, ui.FACE_REGULAR, k.faint)
+                v.text("firmware", "Firmware ${app.firmware}", fw)
+            }
+        }
+    }
+}
+
+priv fn nav_item(app: App, mut v: ui.View<Msg>, ix: u64, symbol: str, label: str) {
+    let k: Look = look()
+    let active: bool = app.tab == ix && app.connected
+    let st: ui.StyleId = if active {
+        v.style(ui.Style { pad: ui.Insets.xy(12.0, 10.0), radius: 10.0, bg: .Some(k.raised) })
+    } else {
+        v.style(ui.Style { pad: ui.Insets.xy(12.0, 10.0), radius: 10.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(k.text.with_alpha(0.05)), pressed_bg: .Some(k.text.with_alpha(0.09)) })
+    }
+    v.row_ix(ix, ui.Box { gap: 12.0, align: .Center, style: st }) { mut v =>
+        v.on_click(Msg.Tab { index: ix })
+        icon(mut v, "icon", symbol, 15.0, if active { k.accent } else { k.muted })
+        let words: ui.StyleId = type_of(mut v, 13.5, if active { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }, if active { k.text } else { k.muted })
+        v.text("label", label, words)
+    }
+}
+
+priv fn page_name(tab: u64) -> str {
+    match tab {
+        0u64 => "Sound",
+        1u64 => "Equalizer",
+        2u64 => "Microphone",
+        3u64 => "Mixer",
+        4u64 => "Device",
+        _ => "Profiles",
+    }
+}
+
+priv fn page_about(app: App) -> str {
+    let output: str = oca.proto.output_name(app.state.output)
+    match app.tab {
+        0u64 => "Effects for the $output. The other output keeps its own.",
+        1u64 => "Shapes the sound of the $output.",
+        2u64 => "CrystalVoice, voice effects and the microphone's own equalizer.",
+        3u64 => "Windows volumes and formats, and hearing your inputs directly.",
+        4u64 => "The converter's filter, the sound card's options, factory settings.",
+        _ => "Everything at once, kept under a name.",
+    }
+}
+
+priv fn header(app: App, mut v: ui.View<Msg>) {
+    v.row("header", ui.Box { gap: 16.0, align: .Center, pad: ui.Insets { left: PAGE_PAD, top: 24.0, right: PAGE_PAD, bottom: 18.0 } }) { mut v =>
+        v.col("titles", ui.Box { gap: 5.0 }) { mut v =>
+            page_title(mut v, "title", page_name(app.tab))
+            note(mut v, "about", page_about(app))
+        }
+        output_switch(app, mut v)
+    }
+}
+
+/// The choice between speakers and headphones, at the top of every page.
+priv fn output_switch(app: App, mut v: ui.View<Msg>) {
+    let k: Look = look()
+    let shell: ui.StyleId = v.style(ui.Style { bg: .Some(k.side), radius: 12.0, border_w: 1.0, border: .Some(k.line), pad: ui.Insets.all(4.0) })
+    v.row("output", ui.Box { w: .Hug, gap: 4.0, style: shell }) { mut v =>
+        for ix in 0u64..2u64 {
+            let active: bool = (ix == 0u64) == (app.state.output == .Speakers)
+            let st: ui.StyleId = if active {
+                v.style(ui.Style { pad: ui.Insets.xy(14.0, 8.0), radius: 9.0, bg: .Some(k.accent.with_alpha(0.16)) })
+            } else {
+                v.style(ui.Style { pad: ui.Insets.xy(14.0, 8.0), radius: 9.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(k.text.with_alpha(0.06)), pressed_bg: .Some(k.text.with_alpha(0.11)) })
+            }
+            let ink: ui.Color = if active { k.accent } else { k.muted }
+            v.row_ix(ix, ui.Box { w: .Hug, gap: 8.0, align: .Center, style: st }) { mut v =>
+                v.on_click(Msg.Output { index: ix })
+                if ix == 0u64 {
+                    icon(mut v, "icon", "speaker.wave.2", 14.0, ink)
+                } else {
+                    headphones_drawing(mut v, "icon", 20.0, ink)
+                }
+                let words: ui.StyleId = type_of(mut v, 13.0, ui.FACE_MEDIUM, ink)
+                v.text("label", if ix == 0u64 { "Speakers" } else { "Headphones" }, words)
+            }
+        }
+    }
+}
+
+/// The bar at the bottom: the Windows volume of what plays and of the microphone, and the
+/// last thing the window has to say.
+priv fn dock(app: App, mut v: ui.View<Msg>) {
+    let k: Look = look()
+    rule(mut v, "dock-edge")
+    let st: ui.StyleId = v.style(ui.Style { bg: .Some(k.side), pad: ui.Insets.xy(PAGE_PAD, 12.0) })
+    v.row("dock", ui.Box { gap: 26.0, align: .Center, style: st }) { mut v =>
+        let playing: Option<u64> = dock_endpoint(app, false)
+        if playing is .Some(i) {
+            volume_strip(app, mut v, i, 190.0)
+        }
+        let recording: Option<u64> = dock_endpoint(app, true)
+        if recording is .Some(i) {
+            volume_strip(app, mut v, i, 190.0)
+        }
+        let words: ui.StyleId = v.style(ui.Style { font: ui.Font { size_pt: 12.0, line_height: 16.0, align: .Right }, text_align: .Some(.Right), color: .Some(if app.failed { k.danger } else { k.muted }) })
+        v.text_box("status", app.status, .Fill, .Hug, words)
+    }
+}
+
+/// The endpoint the bar at the bottom shows for playing or for recording: the one Windows
+/// uses by default, or the first there is.
+priv fn dock_endpoint(app: App, recording: bool) -> Option<u64> {
+    let first: Option<u64> = .None
+    for i in 0..app.endpoints.len() {
+        if app.endpoints[i].recording == recording {
+            if app.endpoints[i].is_default {
+                return .Some(i)
+            }
+            if first is .None {
+                first = .Some(i)
+            }
+        }
+    }
+    first
+}
+
+/// One Windows endpoint: a button that mutes it, its volume and the volume in figures.
+priv fn volume_strip(app: App, mut v: ui.View<Msg>, i: u64, w: f32) {
+    let k: Look = look()
+    let e: oca.audio.Endpoint = app.endpoints[i].clone()
+    let level: str = oca.volume.setting(e.name, "volume")
+    let mute: str = oca.volume.setting(e.name, "mute")
+    let symbol: str = if e.recording { if e.muted { "mic.slash" } else { "mic" } } else { if e.muted { "speaker.slash" } else { "speaker.wave.2" } }
+    v.row_ix(i, ui.Box { w: .Hug, gap: 10.0, align: .Center }) { mut v =>
+        icon_button(mut v, "mute", symbol, if e.muted { "Unmute ${e.name}" } else { "Mute ${e.name}" }, e.muted, k.danger, Msg.Flip { name: mute.clone() })
+        slider(mut v, "level", e.name, e.volume, ui.kit.SliderSpec { min: 0.0, max: 1.0, step: 0.01, width: w }, e.muted, |x| Msg.Volume { name: level.clone(), value: x })
+        reading(mut v, "value", "${oca.volume.percent(e.volume)}%", 40.0, 12.5, k.muted)
+    }
+}
+
+priv fn waiting(app: App, mut v: ui.View<Msg>) {
+    let k: Look = look()
+    v.col("waiting", ui.Box { h: .Fill, gap: 12.0, align: .Center, justify: .Center }) { mut v =>
+        headphones_drawing(mut v, "art", 72.0, k.faint)
+        title(mut v, "title", "Looking for a Sound Blaster G8")
+        note(mut v, "about", "Plug the sound card in. This window finds it by itself.")
+        if app.failed {
+            let words: ui.StyleId = type_of(mut v, 12.0, ui.FACE_REGULAR, k.danger)
+            v.text("status", app.status, words)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Parts the pages share
+
+/// A list of the presets of one kind, with a box to search it, the presets in use with their
+/// rename and delete buttons, and a box to keep the current settings under a new name.
+priv fn preset_panel(app: App, mut v: ui.View<Msg>, kind: str, heading: str) {
+    let k: Look = look()
+    let slot: u64 = kind_at(kind)
+    let st: ui.StyleId = v.style(ui.Style { bg: .Some(k.card), radius: 14.0, squircle: true, border_w: 1.0, border: .Some(k.line), pad: ui.Insets.all(12.0) })
+    v.col("presets-$kind", ui.Box { w: .Fixed { pt: LIST_W }, h: .Fill, gap: 10.0, style: st }) { mut v =>
+        v.row("head", ui.Box { align: .Center, pad: ui.Insets { left: 4.0, top: 4.0, right: 4.0, bottom: 0.0 } }) { mut v =>
+            title(mut v, "title", heading)
+        }
+        text_box(mut v, "search", "Search", app.searches[slot], |move text| Msg.Search { kind: kind.clone(), text })
+        v.scroll("list", ui.Box { h: .Fill, gap: 2.0 }) { mut v =>
+            let shown_n: u64 = 0u64
+            for i in 0..app.presets.len() {
+                if app.presets[i].kind == kind && matches_search(app.presets[i].name, app.searches[slot]) {
+                    shown_n += 1u64
+                    pick_row(mut v, i, app.presets[i].name, app.in_use[i], Msg.Apply { kind: kind.clone(), name: app.presets[i].name.clone() })
+                }
+            }
+            if shown_n == 0u64 {
+                v.row("none", ui.Box { pad: ui.Insets.all(10.0) }) { mut v =>
+                    note(mut v, "text", if app.searches[slot].is_empty() { "None yet. Save one below, or bring in the Creative App's on the Profiles page." } else { "Nothing by that name." })
+                }
+            }
+        }
+        rule(mut v, "edge")
+        // Each stored preset the device is set to now, by name, so that it is plain which
+        // one Rename and Delete act on when several hold the same values.
+        for i in 0..app.presets.len() {
+            if app.presets[i].kind == kind && app.in_use[i] && is_stored(app, i) {
+                v.row_ix(i, ui.Box { gap: 6.0, align: .Center, pad: ui.Insets { left: 4.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                    let words: ui.StyleId = type_of(mut v, 12.0, ui.FACE_REGULAR, k.muted)
+                    v.text_box("which", app.presets[i].name, .Fill, .Hug, words)
+                    button(mut v, "rename", "Rename", .Ghost, Msg.Rename { kind: kind.clone(), name: app.presets[i].name.clone() })
+                    button(mut v, "delete", "Delete", .Ghost, Msg.Delete { kind: kind.clone(), name: app.presets[i].name.clone() })
+                }
+            }
+        }
+        v.row("save", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            text_box(mut v, "name", "Name for a new ${oca.presets.title(kind)}", app.names[slot], |move text| Msg.Name { kind: kind.clone(), text })
+            button(mut v, "keep", "Save", .Soft, Msg.Save { kind: kind.clone() })
+        }
+    }
+}
+
+/// Whether a preset is a file the user can rename or delete, not one that is built in.
+priv fn is_stored(app: App, i: u64) -> bool {
+    for b in move oca.presets.builtin(app.presets[i].kind) {
+        if b.name == app.presets[i].name && app.presets[i].any.len() == b.any.len() && app.presets[i].speakers.is_empty() && app.presets[i].headphones.is_empty() {
+            return false
+        }
+    }
+    true
+}
+
+/// A card for one thing that is either on or off: a symbol, a switch, what it is called and
+/// what it does.
+priv fn switch_tile(app: App, mut v: ui.View<Msg>, name: str, label: str, about: str, symbol: str, w: f32) {
+    let k: Look = look()
+    let on: bool = is_on(app, name)
+    tile_tall(mut v, name, w, SWITCH_TILE_H, false) { mut v =>
+        v.row("top", ui.Box { align: .Center }) { mut v =>
+            let badge: ui.StyleId = v.style(ui.Style { radius: 10.0, squircle: true, bg: .Some(if on { k.accent.with_alpha(0.15) } else { k.text.with_alpha(0.06) }) })
+            v.row("badge", ui.Box { w: .Fixed { pt: 36.0 }, h: .Fixed { pt: 36.0 }, align: .Center, justify: .Center, style: badge }) { mut v =>
+                icon(mut v, "icon", symbol, 16.0, if on { k.accent } else { k.muted })
+            }
+            v.space()
+            toggle(mut v, "switch", label, on, Msg.Flip { name: name.clone() })
+        }
+        v.col("words", ui.Box { gap: 5.0 }) { mut v =>
+            title(mut v, "title", label)
+            note(mut v, "about", about)
+        }
+    }
+}
+
+priv fn spec_of(param: oca.proto.Param, width: f32) -> ui.kit.SliderSpec {
+    let step: f32 = match param.kind {
+        .Percent => 0.01,
+        .Decibel => 0.5,
+        .Hertz => 5.0,
+        _ => 1.0,
+    }
+    ui.kit.SliderSpec { min: param.lo, max: param.hi, step, width }
+}
+
+/// The slider for one effect setting, `w` wide.
+priv fn effect_slider(app: App, mut v: ui.View<Msg>, key: str, label: str, name: str, w: f32, quiet: bool) {
+    let at: Option<u64> = param_at(app, name)
+    let .Some(i) = at else {
+        return
+    }
+    slider(mut v, key, label, app.state.values[i], spec_of(app.state.params[i], w), quiet, |x| Msg.Slide { name: name.clone(), value: x })
+}
+
+/// The top of an effect's card: its name, its switch, and its level in large figures.
+priv fn effect_head(app: App, mut v: ui.View<Msg>, name: str, label: str, on: bool) {
+    let k: Look = look()
+    v.row("top", ui.Box { align: .Center }) { mut v =>
+        title(mut v, "title", label)
+        v.space()
+        toggle(mut v, "switch", label, on, Msg.Flip { name: name.clone() })
+    }
+    let figures: ui.StyleId = v.style(ui.Style { font: ui.Font { size_pt: 28.0, face: ui.FACE_LIGHT, explicit_face: true, tabular_digits: true }, color: .Some(if on { k.text } else { k.faint }) })
+    v.text("figures", shown(app, "$name-level"), figures)
+}
+
+/// A card for an effect that has a switch and a level.
+priv fn effect_tile(app: App, mut v: ui.View<Msg>, name: str, label: str, w: f32) {
+    let on: bool = is_on(app, name)
+    tile(mut v, name, w, !on) { mut v =>
+        effect_head(app, mut v, name, label, on)
+        effect_slider(app, mut v, "level", "$label level", "$name-level", w - CARD_PAD * 2.0 - 2.0, !on)
+    }
+}
+
+/// A named line with a figure at its right, above a second slider in a card.
+priv fn sub_head(mut v: ui.View<Msg>, key: str, label: str, figure: str) {
+    let k: Look = look()
+    v.row(key, ui.Box { align: .Center }) { mut v =>
+        let words: ui.StyleId = type_of(mut v, 12.0, ui.FACE_REGULAR, k.muted)
+        v.text_box("label", label, .Fill, .Hug, words)
+        reading(mut v, "figure", figure, 70.0, 12.0, k.muted)
+    }
+}
+
+/// The choices of a setting that has a few named ones, as a row to pick from.
+priv fn choice(app: App, mut v: ui.View<Msg>, key: str, name: str, w: f32) {
+    let at: Option<u64> = param_at(app, name)
+    let .Some(i) = at else {
+        return
+    }
+    let choices: Vec<str> = std.text.split(app.state.params[i].choices, "|")
+    let now: str = oca.proto.format_value(app.state.params[i], app.state.values[i])
+    let labels: Vec<str> = []
+    let chosen: u64 = 0u64
+    for c in 0..choices.len() {
+        labels.push(setting_label(choices[c]))
+        if choices[c] == now {
+            chosen = c
+        }
+    }
+    segmented(mut v, key, labels.view_of(), chosen, w, |c| Msg.Pick { name: name.clone(), text: choices[c].clone() })
+}
+
+/// A gain in decibels as it is written under an equalizer slider: `+3`, `-2.5`, `0`.
+pub fn gain_short(value: f32) -> str {
+    let tenths: i64 = std.f32.round(value * 10.0).to_i64()
+    if tenths == 0 {
+        return "0"
+    }
+    let size: i64 = if tenths < 0 { 0 - tenths } else { tenths }
+    let sign: str = if tenths < 0 { "-" } else { "+" }
+    if size % 10 == 0 { "$sign${size / 10}" } else { "$sign${size / 10}.${size % 10}" }
+}
+
+/// An equalizer: a slider up and down for each band, with a curve drawn through their thumbs.
+/// `prefix` and a band's name give the setting; `preamp` names a gain shown apart at the
+/// left, or is empty. `w` is the room there is across.
+priv fn eq_panel(app: App, mut v: ui.View<Msg>, key: str, prefix: str, bands: [str], preamp: str, w: f32, h: f32, on: bool) {
+    let k: Look = look()
+    let n: u64 = bands.len()
+    if n == 0u64 {
+        return
+    }
+    let pre_w: f32 = if preamp.is_empty() { 0.0 } else { 78.0 }
+    let scale_w: f32 = 30.0
+    let column: f32 = std.f32.floor((w - pre_w - scale_w) / n.to_f32())
+    let across: f32 = column * n.to_f32()
+    // Where each band's thumb sits, for the curve.
+    let ys: Vec<f32> = []
+    let lo: f32 = -12.0
+    let hi: f32 = 12.0
+    for i in 0..n {
+        let at: Option<u64> = param_at(app, "$prefix${bands[i]}")
+        if at is .Some(p) {
+            lo = app.state.params[p].lo
+            hi = app.state.params[p].hi
+            ys.push(thumb_y(ui.kit.slider_ratio(app.state.values[p], spec_of(app.state.params[p], column)), h))
+        } else {
+            ys.push(h * 0.5)
+        }
+    }
+    v.row(key, ui.Box { align: .Start }) { mut v =>
+        if !preamp.is_empty() {
+            v.col("preamp", ui.Box { w: .Fixed { pt: pre_w - 18.0 }, gap: 8.0, align: .Center }) { mut v =>
+                let at: Option<u64> = param_at(app, preamp)
+                if at is .Some(p) {
+                    vslider(mut v, "gain", "Pre-amp", app.state.values[p], 0.0, spec_of(app.state.params[p], column), pre_w - 18.0, h, !on, |x| Msg.Slide { name: preamp.clone(), value: x })
+                    band_caption(mut v, "caption", gain_short(app.state.values[p]), "Pre-amp", pre_w - 18.0, on)
+                }
+            }
+            let edge: ui.StyleId = v.style(ui.Style { bg: .Some(k.line) })
+            v.col("gap-a", ui.Box { w: .Fixed { pt: 8.0 } }) { mut _v => }
+            v.col("edge", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: h }, style: edge }) { mut _v => }
+            v.col("gap-b", ui.Box { w: .Fixed { pt: 9.0 } }) { mut _v => }
+        }
+        // The scale: the gain at the top, middle and bottom of the sliders' travel.
+        v.col("scale", ui.Box { w: .Fixed { pt: scale_w }, h: .Fixed { pt: h }, pad: ui.Insets { left: 0.0, top: 3.0, right: 8.0, bottom: 3.0 } }) { mut v =>
+            reading(mut v, "top", gain_short(hi), scale_w - 8.0, 10.5, k.faint)
+            v.spacer("a", .Fill, .Fill)
+            reading(mut v, "mid", "0", scale_w - 8.0, 10.5, k.faint)
+            v.spacer("b", .Fill, .Fill)
+            reading(mut v, "bottom", gain_short(lo), scale_w - 8.0, 10.5, k.faint)
+        }
+        v.col("bands", ui.Box { w: .Fixed { pt: across }, gap: 8.0 }) { mut v =>
+            v.stack("plot", ui.Box { w: .Fixed { pt: across }, h: .Fixed { pt: h } }) { mut v =>
+                eq_curve(mut v, "curve", ys.view_of(), column, h, on)
+                v.row("sliders", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                    for i in 0..n {
+                        let name: str = "$prefix${bands[i]}"
+                        let at: Option<u64> = param_at(app, name)
+                        if at is .Some(p) {
+                            vslider(mut v, bands[i], band_label(bands[i]), app.state.values[p], 0.0, spec_of(app.state.params[p], column), column, h, !on, |x| Msg.Slide { name: name.clone(), value: x })
+                        }
+                    }
+                }
+            }
+            v.row("captions", ui.Box {}) { mut v =>
+                for i in 0..n {
+                    band_caption(mut v, bands[i], gain_short(value_of(app, "$prefix${bands[i]}", 0.0)), band_short(bands[i]), column, on)
+                }
+            }
+        }
+    }
+}
+
+/// What is written under an equalizer slider: its gain, and under that its band.
+priv fn band_caption(mut v: ui.View<Msg>, key: str, gain: str, band: str, w: f32, on: bool) {
+    let k: Look = look()
+    v.col(key, ui.Box { w: .Fixed { pt: w }, gap: 3.0, align: .Center }) { mut v =>
+        let figure: ui.StyleId = v.style(ui.Style { font: ui.Font { size_pt: 12.0, face: ui.FACE_MEDIUM, explicit_face: true, tabular_digits: true, align: .Center }, text_align: .Some(.Center), color: .Some(if on { k.text } else { k.muted }) })
+        v.text_box("gain", gain, .Fill, .Hug, figure)
+        let words: ui.StyleId = v.style(ui.Style { font: ui.Font { size_pt: 10.5, align: .Center }, text_align: .Some(.Center), color: .Some(k.faint) })
+        v.text_box("band", band, .Fill, .Hug, words)
+    }
+}
+
+/// The picture behind an equalizer's sliders: level lines, and a curve through the thumbs
+/// (whose heights are `ys`, one every `column` points) with a glow under it.
+priv fn eq_curve(mut v: ui.View<Msg>, key: str, ys: [f32], column: f32, h: f32, on: bool) {
+    let k: Look = look()
+    let n: u64 = ys.len()
+    let across: f32 = column * n.to_f32()
+    let ink: ui.Color = if on { k.accent } else { k.faint }
+    v.canvas(key, ui.Size { w: across, h }) { mut c, _t =>
+        // Level lines at the top, quarter, middle, three quarters and bottom of the travel.
+        for g in 0u64..5u64 {
+            let y: f32 = thumb_y(g.to_f32() * 0.25, h)
+            c.line(ui.canvas.Pt.new(0.0, y), ui.canvas.Pt.new(across, y), ui.canvas.StrokeStyle { width: 1.0, ink: if g == 2u64 { k.text.with_alpha(0.16) } else { k.text.with_alpha(0.05) } })
+        }
+        let top: ui.Color = ink.with_alpha(if on { 0.11 } else { 0.06 })
+        // Fully clear, colour and all: a coloured vertex with no opacity would add light.
+        let none: ui.Color = ui.Color.clear()
+        let glow: ui.canvas.StrokeStyle = pen(7.0, ink.with_alpha(if on { 0.16 } else { 0.0 }))
+        let line: ui.canvas.StrokeStyle = pen(2.2, ink)
+        // The curve runs level from the left edge to the first thumb, through the thumbs in
+        // short straight pieces, and level from the last thumb to the right edge.
+        let steps: u64 = 5u64
+        let px: f32 = 0.0
+        let py: f32 = ys[0u64]
+        for i in 0..n + 1u64 {
+            let pieces: u64 = if i == 0u64 || i == n { 1u64 } else { steps }
+            for s in 1u64..pieces + 1u64 {
+                let x: f32 = if i == 0u64 { column * 0.5 } else if i == n { across } else { column * (i.to_f32() - 0.5) + column * s.to_f32() / steps.to_f32() }
+                let y: f32 = if i == 0u64 {
+                    ys[0u64]
+                } else if i == n {
+                    ys[n - 1u64]
+                } else {
+                    let before: f32 = if i >= 2u64 { ys[i - 2u64] } else { ys[0u64] }
+                    let after: f32 = if i + 1u64 < n { ys[i + 1u64] } else { ys[n - 1u64] }
+                    let bent: f32 = curve_at(before, ys[i - 1u64], ys[i], after, s.to_f32() / steps.to_f32())
+                    if bent < 0.0 { 0.0 } else if bent > h { h } else { bent }
+                }
+                let a: ui.canvas.Pt = ui.canvas.Pt.new(px, py)
+                let b: ui.canvas.Pt = ui.canvas.Pt.new(x, y)
+                c.tri(a, b, ui.canvas.Pt.new(x, h), top, top, none, 0u32)
+                c.tri(a, ui.canvas.Pt.new(x, h), ui.canvas.Pt.new(px, h), top, none, none, 0u32)
+                c.line(a, b, glow)
+                c.line(a, b, line)
+                px = x
+                py = y
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The pages
+
+priv fn sound_page(app: App, mut v: ui.View<Msg>) {
+    v.row("sound", ui.Box { h: .Fill, gap: GAP }) { mut v =>
+        preset_panel(app, mut v, "mode", "Sound modes")
+        v.scroll("cards", ui.Box { h: .Fill, gap: GAP, pad: ui.Insets { left: 0.0, top: 0.0, right: SCROLL_ROOM, bottom: 18.0 } }) { mut v =>
+            let w: f32 = beside_list_w(app)
+            let third: f32 = std.f32.floor((w - GAP * 2.0) / 3.0)
+            let half: f32 = std.f32.floor((w - GAP) / 2.0)
+            let inner: f32 = half - CARD_PAD * 2.0 - 2.0
+            v.row("modes", ui.Box { gap: GAP, align: .Start }) { mut v =>
+                switch_tile(app, mut v, "acoustic-engine", "Acoustic Engine", "The effects below, all at once.", "waveform", third)
+                switch_tile(app, mut v, "scout-mode", "Scout Mode", "Brings out footsteps and other quiet cues in games.", "eye", third)
+                switch_tile(app, mut v, "direct-mode", "Direct Mode", "Untouched audio with every effect bypassed.", "bolt", third)
+            }
+            v.row("first", ui.Box { gap: GAP, align: .Start }) { mut v =>
+                effect_tile(app, mut v, "surround", "Surround", half)
+                effect_tile(app, mut v, "crystalizer", "Crystalizer", half)
+            }
+            v.row("second", ui.Box { gap: GAP, align: .Start }) { mut v =>
+                let bass: bool = is_on(app, "bass")
+                tile_tall(mut v, "bass", half, DEEP_TILE_H, !bass) { mut v =>
+                    effect_head(app, mut v, "bass", "Bass", bass)
+                    effect_slider(app, mut v, "level", "Bass level", "bass-level", inner, !bass)
+                    sub_head(mut v, "crossover-head", "Crossover", shown(app, "bass-crossover"))
+                    effect_slider(app, mut v, "crossover", "Bass crossover", "bass-crossover", inner, !bass)
+                }
+                let smart: bool = is_on(app, "smart-volume")
+                tile_tall(mut v, "smart-volume", half, DEEP_TILE_H, !smart) { mut v =>
+                    effect_head(app, mut v, "smart-volume", "Smart Volume", smart)
+                    effect_slider(app, mut v, "level", "Smart Volume level", "smart-volume-level", inner, !smart)
+                    sub_head(mut v, "mode-head", "Mode", "")
+                    choice(app, mut v, "mode", "smart-volume-mode", inner)
+                }
+            }
+            v.row("third", ui.Box { gap: GAP, align: .Start }) { mut v =>
+                effect_tile(app, mut v, "dialog-plus", "Dialog Plus", half)
+                tile(mut v, "decoder", half, false) { mut v =>
+                    title(mut v, "title", "Decoder")
+                    note(mut v, "about", "For Dolby Digital sources. Full keeps loud and quiet as they were mixed; night evens them out.")
+                    choice(app, mut v, "range", "decoder-dynamic-range", inner)
+                }
+            }
+        }
+    }
+}
+
+priv fn equalizer_page(app: App, mut v: ui.View<Msg>) {
+    let k: Look = look()
+    v.row("equalizer", ui.Box { h: .Fill, gap: GAP }) { mut v =>
+        preset_panel(app, mut v, "eq", "Equalizer presets")
+        v.scroll("cards", ui.Box { h: .Fill, gap: GAP, pad: ui.Insets { left: 0.0, top: 0.0, right: SCROLL_ROOM, bottom: 18.0 } }) { mut v =>
+            let w: f32 = beside_list_w(app)
+            let on: bool = is_on(app, "eq")
+            card(mut v, "bands") { mut v =>
+                v.row("top", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                    title(mut v, "title", "Graphic equalizer")
+                    chip(mut v, "output", setting_label(oca.proto.output_name(app.state.output)), k.accent)
+                    v.space()
+                    button(mut v, "flat", "Reset to flat", .Soft, Msg.Apply { kind: "eq", name: "Flat" })
+                    v.col("gap", ui.Box { w: .Fixed { pt: 6.0 } }) { mut _v => }
+                    toggle(mut v, "switch", "Equalizer", on, Msg.Flip { name: "eq" })
+                }
+                let bands: Vec<str> = oca.proto.eq_bands()
+                // As tall as the window allows, so a big window gives fine control.
+                let room: f32 = app.height - 508.0
+                eq_panel(app, mut v, "panel", "eq-", bands.view_of(), "eq-preamp", w - CARD_PAD * 2.0 - 2.0, if room < 200.0 { 200.0 } else if room > 400.0 { 400.0 } else { room }, on)
+            }
+            card(mut v, "tips") { mut v =>
+                title(mut v, "title", "Good to know")
+                note(mut v, "a", "Each output keeps its own equalizer. Picking a preset sets the active output now, and the other one when you next switch to it.")
+                note(mut v, "b", "Lower the pre-amp when you raise bands a lot, so loud passages do not clip.")
+            }
+        }
+    }
+}
+
+priv fn microphone_page(app: App, mut v: ui.View<Msg>) {
+    v.row("microphone", ui.Box { h: .Fill, gap: GAP }) { mut v =>
+        v.col("lists", ui.Box { w: .Fixed { pt: LIST_W }, h: .Fill, gap: GAP }) { mut v =>
+            preset_panel(app, mut v, "voice", "Voice effects")
+            preset_panel(app, mut v, "mic-eq", "Microphone presets")
+        }
+        v.scroll("cards", ui.Box { h: .Fill, gap: GAP, pad: ui.Insets { left: 0.0, top: 0.0, right: SCROLL_ROOM, bottom: 18.0 } }) { mut v =>
+            let w: f32 = beside_list_w(app)
+            let third: f32 = std.f32.floor((w - GAP * 2.0) / 3.0)
+            let half: f32 = std.f32.floor((w - GAP) / 2.0)
+            v.row("modes", ui.Box { gap: GAP, align: .Start }) { mut v =>
+                switch_tile(app, mut v, "crystalvoice", "CrystalVoice", "Everything on this page, all at once.", "mic", third)
+                switch_tile(app, mut v, "mic-echo-cancel", "Echo cancellation", "Keeps your speakers out of your microphone.", "waveform", third)
+                switch_tile(app, mut v, "mic-voice-fx", "Voice effect", "Changes how your voice sounds to others.", "sparkles", third)
+            }
+            v.row("levels", ui.Box { gap: GAP, align: .Start }) { mut v =>
+                effect_tile(app, mut v, "mic-noise-reduction", "Noise reduction", half)
+                effect_tile(app, mut v, "mic-smart-volume", "Smart Volume", half)
+            }
+            let on: bool = is_on(app, "mic-eq")
+            card(mut v, "bands") { mut v =>
+                v.row("top", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                    title(mut v, "title", "Microphone equalizer")
+                    v.space()
+                    button(mut v, "flat", "Reset to flat", .Soft, Msg.Apply { kind: "mic-eq", name: "Flat" })
+                    v.col("gap", ui.Box { w: .Fixed { pt: 6.0 } }) { mut _v => }
+                    toggle(mut v, "switch", "Microphone equalizer", on, Msg.Flip { name: "mic-eq" })
+                }
+                let bands: Vec<str> = oca.proto.mic_eq_bands()
+                eq_panel(app, mut v, "panel", "mic-eq-", bands.view_of(), "", w - CARD_PAD * 2.0 - 2.0, EQ_H, on)
+            }
+            let monitor: Option<u64> = mixer_at(app, "mic-monitor")
+            if monitor is .Some(i) {
+                card(mut v, "monitor") { mut v =>
+                    title(mut v, "title", "Hear yourself")
+                    note(mut v, "about", "Plays your microphone straight into your speakers or headphones, without delay.")
+                    monitor_row(app, mut v, i, w - CARD_PAD * 2.0 - 2.0)
+                }
+            }
+        }
+    }
+}
+
+/// One monitored input: a button that mutes it, what it is, its level and the level in figures.
+priv fn monitor_row(app: App, mut v: ui.View<Msg>, i: u64, w: f32) {
+    let k: Look = look()
+    let control: oca.device.MixerControl = app.state.mixer[i].clone()
+    let name: str = control.name.clone()
+    v.row_ix(i, ui.Box { gap: 12.0, align: .Center }) { mut v =>
+        icon_button(mut v, "mute", if control.muted { "speaker.slash" } else { "speaker.wave.2" }, if control.muted { "Unmute ${monitor_label(name)} monitoring" } else { "Mute ${monitor_label(name)} monitoring" }, control.muted, k.danger, Msg.Flip { name: "$name-mute" })
+        let words: ui.StyleId = type_of(mut v, 13.0, ui.FACE_REGULAR, k.text)
+        v.text_box("name", monitor_label(name), .Fixed { pt: 110.0 }, .Hug, words)
+        slider(mut v, "level", "${monitor_label(name)} monitoring", control.level.to_f32(), ui.kit.SliderSpec { min: control.min.to_f32(), max: control.max.to_f32(), step: 1.0, width: w - 34.0 - 110.0 - 44.0 - 36.0 }, control.muted, |x| Msg.Monitor { name: name.clone(), value: x })
+        reading(mut v, "value", "${control.level} / ${control.max}", 44.0, 12.5, k.muted)
+    }
+}
+
+/// The distinct sample rates, or bit depths, among the formats an endpoint offers, in words.
+priv fn format_parts(formats: [oca.audio.Format], rates: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in formats {
+        let part: str = if rates { "${oca.volume.kilohertz(f.rate)} kHz" } else { "${f.bits}-bit" }
+        if !out.contains(part) {
+            out.push(part)
+        }
+    }
+    out
+}
+
+/// Where `wanted` is in `items`.
+priv fn place_of(items: [str], wanted: str) -> Option<u64> {
+    for i in 0..items.len() {
+        if items[i] == wanted {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// One Windows endpoint on the Mixer page: mute, name, volume, and its sample rate and bit depth.
+priv fn endpoint_row(app: App, mut v: ui.View<Msg>, i: u64, w: f32) {
+    let k: Look = look()
+    let e: oca.audio.Endpoint = app.endpoints[i].clone()
+    let level: str = oca.volume.setting(e.name, "volume")
+    let mute: str = oca.volume.setting(e.name, "mute")
+    let format: str = oca.volume.setting(e.name, "format")
+    let symbol: str = if e.recording { if e.muted { "mic.slash" } else { "mic" } } else { if e.muted { "speaker.slash" } else { "speaker.wave.2" } }
+    let formats: Vec<oca.audio.Format> = offered(app, e.id)
+    let rates: Vec<str> = format_parts(formats.view_of(), true)
+    let depths: Vec<str> = format_parts(formats.view_of(), false)
+    let rate_now: str = "${oca.volume.kilohertz(e.format.rate)} kHz"
+    let depth_now: str = "${e.format.bits}-bit"
+    let rate_w: f32 = 112.0
+    let depth_w: f32 = 92.0
+    v.row_ix(i, ui.Box { gap: 12.0, align: .Start }) { mut v =>
+        icon_button(mut v, "mute", symbol, if e.muted { "Unmute ${e.name}" } else { "Mute ${e.name}" }, e.muted, k.danger, Msg.Flip { name: mute.clone() })
+        v.col("name", ui.Box { w: .Fixed { pt: 118.0 }, gap: 2.0, pad: ui.Insets { left: 0.0, top: 8.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+            let words: ui.StyleId = type_of(mut v, 13.0, ui.FACE_REGULAR, k.text)
+            v.text("words", e.name, words)
+            if e.is_default {
+                let small: ui.StyleId = type_of(mut v, 10.5, ui.FACE_REGULAR, k.accent)
+                v.text("default", "Default", small)
+            }
+        }
+        v.row("volume", ui.Box { w: .Hug, gap: 10.0, align: .Center, pad: ui.Insets { left: 0.0, top: 4.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+            slider(mut v, "level", e.name, e.volume, ui.kit.SliderSpec { min: 0.0, max: 1.0, step: 0.01, width: w - 34.0 - 118.0 - 40.0 - rate_w - depth_w - 12.0 * 5.0 - 10.0 }, e.muted, |x| Msg.Volume { name: level.clone(), value: x })
+            reading(mut v, "value", "${oca.volume.percent(e.volume)}%", 40.0, 12.5, k.muted)
+        }
+        if !formats.is_empty() {
+            v.col("depth", ui.Box { w: .Fixed { pt: depth_w } }) { mut v =>
+                ui.kit.select(mut v, "pick", depth_now, depths.view_of(), place_of(depths.view_of(), depth_now), app.menu == "$format-depth", .Dark, Msg.Menu { name: "$format-depth" }, |c| Msg.Format { name: format.clone(), text: depths[c].clone() })
+            }
+            v.col("rate", ui.Box { w: .Fixed { pt: rate_w } }) { mut v =>
+                ui.kit.select(mut v, "pick", rate_now, rates.view_of(), place_of(rates.view_of(), rate_now), app.menu == "$format-rate", .Dark, Msg.Menu { name: "$format-rate" }, |c| Msg.Format { name: format.clone(), text: rates[c].clone() })
+            }
+        }
+    }
+}
+
+priv fn mixer_page(app: App, mut v: ui.View<Msg>) {
+    v.scroll("mixer", ui.Box { h: .Fill, gap: GAP, pad: ui.Insets { left: 0.0, top: 0.0, right: SCROLL_ROOM, bottom: 18.0 } }) { mut v =>
+        let w: f32 = page_w(app) - CARD_PAD * 2.0 - 2.0
+        card(mut v, "playback") { mut v =>
+            title(mut v, "title", "Playback")
+            note(mut v, "about", "What Windows plays through the sound card, and the bit depth and sample rate it is sent at.")
+            for i in 0..app.endpoints.len() {
+                if !app.endpoints[i].recording {
+                    endpoint_row(app, mut v, i, w)
+                }
+            }
+        }
+        card(mut v, "recording") { mut v =>
+            title(mut v, "title", "Recording")
+            note(mut v, "about", "The sound card's inputs as programs see them. What U Hear records whatever is playing.")
+            for i in 0..app.endpoints.len() {
+                if app.endpoints[i].recording {
+                    endpoint_row(app, mut v, i, w)
+                }
+            }
+        }
+        if app.endpoints.is_empty() {
+            card(mut v, "none") { mut v =>
+                note(mut v, "text", "Windows reports no active endpoints for the sound card.")
+            }
+        }
+        card(mut v, "monitor") { mut v =>
+            title(mut v, "title", "Monitoring")
+            note(mut v, "about", "Plays an input straight into your speakers or headphones, without delay.")
+            for i in 0..app.state.mixer.len() {
+                if app.state.mixer[i].name.contains("-monitor") {
+                    monitor_row(app, mut v, i, w)
+                }
+            }
+        }
+    }
+}
+
+/// A setting that is on or off, as a line: what it is called, what it does, and its switch.
+priv fn option_row(app: App, mut v: ui.View<Msg>, name: str, label: str, about: str) {
+    v.row(name, ui.Box { gap: 16.0, align: .Center }) { mut v =>
+        v.col("words", ui.Box { gap: 4.0 }) { mut v =>
+            body(mut v, "label", label)
+            note(mut v, "about", about)
+        }
+        toggle(mut v, "switch", label, is_on(app, name), Msg.Flip { name: name.clone() })
+    }
+}
+
+/// A fact about the device: what it is on the left, its value on the right.
+priv fn fact(mut v: ui.View<Msg>, key: str, label: str, value: str) {
+    let k: Look = look()
+    v.row(key, ui.Box { gap: 12.0, align: .Center }) { mut v =>
+        let words: ui.StyleId = type_of(mut v, 12.5, ui.FACE_REGULAR, k.muted)
+        v.text_box("label", label, .Fixed { pt: 96.0 }, .Hug, words)
+        let figure: ui.StyleId = type_of(mut v, 12.5, ui.FACE_MEDIUM, k.text)
+        v.text_box("value", value, .Fill, .Hug, figure)
+    }
+}
+
+priv fn device_page(app: App, mut v: ui.View<Msg>) {
+    let k: Look = look()
+    v.scroll("device", ui.Box { h: .Fill, gap: GAP, pad: ui.Insets { left: 0.0, top: 0.0, right: SCROLL_ROOM, bottom: 18.0 } }) { mut v =>
+        let w: f32 = page_w(app)
+        let left: f32 = std.f32.floor((w - GAP) * 0.42)
+        v.row("top", ui.Box { gap: GAP, align: .Start }) { mut v =>
+            tile(mut v, "about", left, false) { mut v =>
+                v.row("head", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+                    mark_drawing(mut v, "mark", 34.0)
+                    v.col("words", ui.Box { gap: 3.0 }) { mut v =>
+                        title(mut v, "title", app.model)
+                        note(mut v, "maker", "Creative Technology")
+                    }
+                }
+                rule(mut v, "edge")
+                fact(mut v, "firmware", "Firmware", app.firmware)
+                fact(mut v, "output", "Output", setting_label(oca.proto.output_name(app.state.output)))
+                fact(mut v, "connection", "Connection", "USB")
+                fact(mut v, "presets", "Presets in", app.root)
+            }
+            tile(mut v, "filter", w - GAP - left, false) { mut v =>
+                title(mut v, "title", "Digital filter")
+                note(mut v, "about", "How the converter smooths the signal. The differences are subtle; fast roll-off, minimum phase is the usual choice.")
+                v.col("choices", ui.Box { gap: 2.0 }) { mut v =>
+                    for i in 0..app.state.filters.len() {
+                        pick_row(mut v, i, filter_label(app.state.filters[i]), app.state.filters[i] == app.state.filter, Msg.Pick { name: "filter", text: oca.proto.filter_name(app.state.filters[i]) })
+                    }
+                }
+            }
+        }
+        card(mut v, "options") { mut v =>
+            title(mut v, "title", "Options")
+            let first: bool = true
+            for f in move oca.proto.features() {
+                // Direct Mode has its own switch on the Sound page.
+                if f.name != "direct-mode" && has_feature(app, f.name) {
+                    if !first {
+                        rule(mut v, "edge-${f.name}")
+                    }
+                    first = false
+                    option_row(app, mut v, f.name, feature_label(f.name), sentence(f.about))
+                }
+            }
+        }
+        card(mut v, "reset") { mut v =>
+            v.row("line", ui.Box { gap: 16.0, align: .Center }) { mut v =>
+                v.col("words", ui.Box { gap: 4.0 }) { mut v =>
+                    title(mut v, "title", "Factory settings")
+                    note(mut v, "about", if app.confirm_reset { "This puts every setting stored in the sound card back to how it left the factory. Sure?" } else { "Puts every setting stored in the sound card back to how it left the factory. Save a profile first if you want your settings back." })
+                }
+                if app.confirm_reset {
+                    button(mut v, "no", "Cancel", .Soft, Msg.CancelReset)
+                    button(mut v, "yes", "Yes, reset", .Danger, Msg.Reset)
+                } else {
+                    button(mut v, "ask", "Restore factory settings", .Soft, Msg.AskReset)
+                }
+            }
+        }
+        let fine: ui.StyleId = type_of(mut v, 11.0, ui.FACE_REGULAR, k.faint)
+        v.text("fine", "oca is an independent open-source program. It is not made or endorsed by Creative Technology.", fine)
+    }
+}
+
+priv fn profiles_page(app: App, mut v: ui.View<Msg>) {
+    v.row("profiles", ui.Box { h: .Fill, gap: GAP }) { mut v =>
+        preset_panel(app, mut v, "profile", "Profiles")
+        v.scroll("cards", ui.Box { h: .Fill, gap: GAP, pad: ui.Insets { left: 0.0, top: 0.0, right: SCROLL_ROOM, bottom: 18.0 } }) { mut v =>
+            card(mut v, "about") { mut v =>
+                title(mut v, "title", "What a profile holds")
+                note(mut v, "what", "Both outputs' effects and equalizers, the microphone settings, the sound card's options and the monitoring levels. Click one to apply it.")
+                note(mut v, "save", "Saving reads both outputs, so the sound card switches to the other one and back for a moment. Playback is muted meanwhile.")
+            }
+            card(mut v, "import") { mut v =>
+                v.row("line", ui.Box { gap: 16.0, align: .Center }) { mut v =>
+                    v.col("words", ui.Box { gap: 4.0 }) { mut v =>
+                        title(mut v, "title", "Creative App presets")
+                        note(mut v, "what", "If the Creative App is installed, its sound modes, equalizer presets, voice effects and microphone presets can be copied in. Presets you already have are left alone.")
+                    }
+                    button(mut v, "import", "Import", .Primary, Msg.Import)
+                }
+            }
+            card(mut v, "terminal") { mut v =>
+                title(mut v, "title", "From the command line")
+                note(mut v, "what", "Everything here can be scripted with oca.exe: for example 'oca profile gaming --both' in a shortcut or a scheduled task. Run 'oca' on its own for the list of commands.")
+            }
+        }
+    }
+}
+
+test "writes gains briefly" {
+    assert gain_short(3.0) == "+3"
+    assert gain_short(-2.5) == "-2.5"
+    assert gain_short(0.0) == "0"
+    assert gain_short(-0.04) == "0"
+    assert gain_short(12.0) == "+12"
+}

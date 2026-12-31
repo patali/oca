@@ -1,0 +1,816 @@
+/// `oca`: an open-source control tool for Creative Sound Blaster USB devices.
+namespace oca
+
+priv const NAME_COLUMN: u64 = 30u64
+
+priv const USAGE: str = "usage: oca <command>
+
+  ui [tab] [--software]      open the window (oca-ui.exe does the same without a console);
+                             --software draws it with the processor instead of the graphics
+                             card: less memory, more processor time while you use it
+  get [name | group]         show one setting, one group, or everything
+  set <name> <value> ...     change one or more settings
+  output [speakers | headphones | toggle]
+  volume                     the Windows volume and mute of each playback and recording endpoint
+  format [endpoint [bits/rate]]
+                             the bit depth and sample rate Windows runs each endpoint at, and
+                             the ones it offers (* marks the one in use); or change one, as in
+                             'oca format speakers 24/96'
+  list                       every setting with the values it accepts
+
+  eq | mic-eq | voice | mode | profile     presets of that kind:
+      (nothing)              list them; * marks the one in use
+      <name> [--both]        apply it
+      save <name> [--both]   keep the current settings under that name
+      show <name>            print what it holds
+      rename <old> to <new>
+      delete <name>
+  import [--replace] [folder]
+                             bring in the presets of an installed Creative App
+  pending [clear]            settings waiting for the output that is not active
+
+  info                       model, firmware and what the device supports
+  reset --yes                restore the device's factory settings
+  devices                    list the sound card's HID interfaces
+  listen [seconds]           print the reports the device sends (read-only, default 30)
+  raw <hex bytes>            send one request (command, then payload) and print the answers
+
+groups: output, volume, format, switches, playback, microphone, decoder, device, monitor, hardware
+
+The sound card keeps separate effect settings for speakers and headphones. A preset
+that holds both is applied to the active output at once; the other output gets its
+part when you next switch to it with oca, or straight away with --both, which
+switches over and back for a moment.
+"
+
+/// Lower-case hex bytes separated by spaces.
+pub fn hex_spaced(bs: [u8]) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0..bs.len() {
+        if i > 0u64 {
+            out.push_byte(' ')
+        }
+        out.push_byte(std.enc.hex_digit_lower((bs[i] / 16u8).to_u64()))
+        out.push_byte(std.enc.hex_digit_lower((bs[i] % 16u8).to_u64()))
+    }
+    out.to_str() ?? ""
+}
+
+/// Length of `bs` without its trailing zero bytes.
+pub fn trimmed_len(bs: [u8]) -> u64 {
+    loop (n: u64 = bs.len()) {
+        if n == 0u64 || bs[n - 1u64] != 0u8 {
+            break n
+        }
+        continue(n - 1u64)
+    }
+}
+
+/// `s` followed by spaces up to `width` columns.
+pub fn pad(s: str, width: u64) -> str {
+    let out: str = s.clone()
+    while out.len() < width {
+        out.push(" ")
+    }
+    out
+}
+
+priv fn hex4(x: u16) -> str {
+    std.enc.hex_str([(x >> 8u16).to_u8(), (x & 0xffu16).to_u8()])
+}
+
+priv fn is_group(name: str) -> bool {
+    match name {
+        "output" | "volume" | "format" | "switches" | "playback" | "microphone" | "decoder" | "device" | "monitor" | "hardware" => true,
+        _ => false,
+    }
+}
+
+priv fn say(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(s)?
+}
+
+/// Prints settings under their group headings. With `only`, just that group.
+priv fn print_rows(rows: [oca.settings.Row], only: str, with_accepts: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let group: str = ""
+    for r in rows {
+        if !only.is_empty() && r.group != only {
+            continue
+        }
+        if r.group != group {
+            group = r.group.clone()
+            say("$group\n")?
+        }
+        let shown: str = if with_accepts { r.accepts.clone() } else { r.value.clone() }
+        say("  ${pad(r.name, NAME_COLUMN)}$shown\n")?
+    }
+}
+
+/// Every setting: the device's, with the Windows volume controls after the output.
+priv fn all_rows(mut link: oca.device.Link) -> Vec<oca.settings.Row> needs { oca.hid.HidSys, std.Unsafe, oca.audio.AudioSys } fails { oca.hid.HidError, oca.device.NoReply, oca.device.Refused } {
+    let out: Vec<oca.settings.Row> = []
+    let device: Vec<oca.settings.Row> = oca.settings.rows(oca.settings.read_state(mut link)?)
+    for r in device {
+        if r.group == "output" {
+            out.push(r.clone())
+        }
+    }
+    let endpoints: Vec<oca.audio.Endpoint> = oca.volume.endpoints()
+    for r in move oca.volume.rows(endpoints.view_of()) {
+        out.push(r)
+    }
+    for r in move oca.volume.format_rows(endpoints.view_of()) {
+        out.push(r)
+    }
+    for r in device {
+        if r.group != "output" {
+            out.push(r.clone())
+        }
+    }
+    out
+}
+
+priv fn get(args: Vec<str>) needs { oca.hid.HidSys, std.Unsafe, oca.audio.AudioSys, std.sys.Stdio } fails { oca.hid.HidError, oca.audio.AudioError, oca.device.NoDevice, oca.device.NoReply, oca.device.Refused, oca.settings.Unknown, std.sys.IoError } {
+    // "output" names both a group and its only setting; show it as the setting.
+    if args.len() < 2u64 || (is_group(args[1u64]) && args[1u64] != "output") {
+        let only: str = if args.len() < 2u64 { "" } else { args[1u64].clone() }
+        if only == "volume" || only == "format" {
+            // The Windows settings need no connection to the device's control interface.
+            let endpoints: Vec<oca.audio.Endpoint> = oca.audio.endpoints(oca.volume.OWNER)?
+            let rows: Vec<oca.settings.Row> = if only == "volume" { oca.volume.rows(endpoints.view_of()) } else { oca.volume.format_rows(endpoints.view_of()) }
+            print_rows(rows.view_of(), only, false)?
+            return
+        }
+        let link: oca.device.Link = oca.device.connect()?
+        let rows: Vec<oca.settings.Row> = all_rows(mut link)?
+        oca.device.close(link)
+        print_rows(rows.view_of(), only, false)?
+        return
+    }
+    let volume: Option<str> = oca.volume.read(args[1u64])?
+    if volume is .Some(v) {
+        say("${pad(args[1u64], NAME_COLUMN)}$v\n")?
+        return
+    }
+    let link: oca.device.Link = oca.device.connect()?
+    let value: str = oca.settings.read(mut link, args[1u64])?
+    oca.device.close(link)
+    say("${pad(args[1u64], NAME_COLUMN)}$value\n")?
+}
+
+/// Shows the format each endpoint runs at and the ones it offers, or changes one endpoint's.
+priv fn format(args: Vec<str>) needs { std.Unsafe, oca.audio.AudioSys, std.sys.Stdio } fails { oca.audio.AudioError, oca.settings.Unknown, oca.proto.BadValue, std.sys.IoError } {
+    let endpoints: Vec<oca.audio.Endpoint> = oca.audio.endpoints(oca.volume.OWNER)?
+    if args.len() >= 3u64 {
+        // Everything after the endpoint is the format, so "24 96" needs no quotes.
+        let name: str = oca.store.slug(args[1u64])
+        let text: str = ""
+        for i in 2u64..args.len() {
+            if i > 2u64 {
+                text.push(" ")
+            }
+            text.push(args[i])
+        }
+        let shown: Option<str> = oca.volume.write("$name-format", text)?
+        let .Some(now) = shown else {
+            fail oca.settings.Unknown { name: args[1u64].clone() }
+        }
+        say("${pad("$name-format", NAME_COLUMN)}$now\n")?
+        return
+    }
+    for e in endpoints {
+        if args.len() == 2u64 && oca.store.slug(e.name) != oca.store.slug(args[1u64]) {
+            continue
+        }
+        let quality: oca.audio.Quality = oca.audio.quality(e.id)?
+        say("${pad(oca.store.slug(e.name), NAME_COLUMN)}${oca.volume.format_text(quality.current)}\n")?
+        // One line for each bit depth, with the sample rates it comes in; a star marks the
+        // format in use.
+        let depths: Vec<u16> = []
+        for c in quality.choices {
+            if !depths.contains(c.bits) {
+                depths.push(c.bits)
+            }
+        }
+        for bits in depths {
+            let line: str = "  ${pad("$bits-bit", 8u64)}"
+            for c in quality.choices {
+                if c.bits == bits {
+                    line.push(" ${oca.volume.kilohertz(c.rate)}${if c.rate == quality.current.rate && bits == quality.current.bits { "*" } else { "" }}")
+                }
+            }
+            say("$line kHz\n")?
+        }
+    }
+}
+
+priv fn set(mut args: Vec<str>) needs { oca.hid.HidSys, std.Unsafe, oca.audio.AudioSys, std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { oca.hid.HidError, oca.audio.AudioError, oca.device.NoDevice, oca.device.NoReply, oca.device.Refused, oca.settings.Unknown, oca.proto.BadValue, std.sys.IoError } {
+    // The Windows volumes are set first: they need no connection to the device.
+    let device_settings: bool = false
+    for i in 0..(args.len() - 1u64) / 2u64 {
+        let name: str = args[1u64 + i * 2u64].clone()
+        let shown: Option<str> = oca.volume.write(name, args[2u64 + i * 2u64])?
+        if shown is .Some(v) {
+            say("${pad(name, NAME_COLUMN)}$v\n")?
+            args[1u64 + i * 2u64] = ""
+        } else {
+            device_settings = true
+        }
+    }
+    if !device_settings {
+        return
+    }
+    let link: oca.device.Link = oca.device.connect()?
+    let root: str = oca.store.root()
+    // Values waiting for this output go in first, so what is set here is not overwritten later.
+    let waited: oca.settings.Applied = oca.settings.Applied { changed: 0u64, skipped: [] }
+    oca.presets.settle(mut link, root, mut waited)?
+    let i: u64 = 1u64
+    while i + 1u64 < args.len() {
+        if args[i].is_empty() {
+            i += 2u64
+            continue
+        }
+        let shown: str = oca.settings.write(mut link, args[i], args[i + 1u64])?
+        say("${pad(args[i], NAME_COLUMN)}$shown\n")?
+        if args[i] == "output" {
+            oca.presets.settle(mut link, root, mut waited)?
+        }
+        i += 2u64
+    }
+    if waited.changed > 0u64 {
+        say("also wrote ${waited.changed} settings that were waiting for this output\n")?
+    }
+    oca.device.close(link)
+}
+
+/// `oca output`: show the active output, switch to one, or toggle.
+priv fn output(args: Vec<str>) needs { oca.hid.HidSys, std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { oca.hid.HidError, oca.device.NoDevice, oca.device.NoReply, oca.device.Refused, oca.proto.BadValue, std.sys.IoError } {
+    let link: oca.device.Link = oca.device.connect()?
+    let active: oca.proto.Output = oca.device.output(mut link)?
+    if args.len() > 1u64 {
+        let wanted: Option<oca.proto.Output> = if args[1u64] == "toggle" { .Some(oca.proto.other_output(active)) } else { oca.proto.output_named(args[1u64]) }
+        let .Some(target) = wanted else {
+            fail oca.proto.BadValue { text: args[1u64].clone(), want: "speakers, headphones or toggle" }
+        }
+        active = oca.device.select_output(mut link, target)?
+        let waited: oca.settings.Applied = oca.settings.Applied { changed: 0u64, skipped: [] }
+        oca.presets.settle(mut link, oca.store.root(), mut waited)?
+        say("${pad("output", NAME_COLUMN)}${oca.proto.output_name(active)}\n")?
+        if waited.changed > 0u64 {
+            say("wrote ${waited.changed} settings that were waiting for this output\n")?
+        }
+    } else {
+        say("${pad("output", NAME_COLUMN)}${oca.proto.output_name(active)}\n")?
+    }
+    oca.device.close(link)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Presets
+
+/// The words of a command line from `from` on, without the `--flags`.
+pub fn plain_words(args: [str], from: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in from..args.len() {
+        if !args[i].starts_with("--") {
+            out.push(args[i].clone())
+        }
+    }
+    out
+}
+
+pub fn has_flag(args: [str], flag: str) -> bool {
+    for a in args {
+        if a == flag {
+            return true
+        }
+    }
+    false
+}
+
+/// A preset name given as one or several words.
+pub fn name_of(words: [str]) -> str {
+    let out: str = ""
+    for w in words {
+        if !out.is_empty() {
+            out.push(" ")
+        }
+        out.push(w)
+    }
+    out
+}
+
+priv fn valid_name(name: str) -> str fails { oca.proto.BadValue } {
+    if oca.store.slug(name).is_empty() {
+        fail oca.proto.BadValue { text: name.clone(), want: "a name with letters or digits" }
+    }
+    match oca.store.slug(name) {
+        "list" | "save" | "show" | "rename" | "delete" => fail oca.proto.BadValue { text: name.clone(), want: "a name that is not also a command" },
+        _ => name.clone(),
+    }
+}
+
+priv struct Current {
+    output: oca.proto.Output,
+    items: Vec<oca.settings.Item>,
+}
+
+/// What the device holds now for a kind of preset. `None` when the device cannot be asked:
+/// the list of presets is still worth showing then.
+priv fn current_of(kind: str) -> Option<Current> needs { oca.hid.HidSys } {
+    try {
+        let link: oca.device.Link = oca.device.connect()?
+        let output: oca.proto.Output = oca.device.output(mut link)?
+        let items: Vec<oca.settings.Item> = oca.presets.capture(mut link, kind)?
+        oca.device.close(link)
+        .Some(Current { output, items })
+    } catch {
+        oca.device.NoDevice { .. } | oca.hid.HidError { .. } | oca.device.NoReply { .. } | oca.device.Refused { .. } => .None,
+    }
+}
+
+priv fn preset_list(kind: str, root: str) needs { oca.hid.HidSys, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    let all: Vec<oca.store.Preset> = oca.presets.all(root, kind)?
+    if all.is_empty() {
+        say("no ${oca.presets.title(kind)}s yet\n  oca $kind save <name>    keeps the current settings\n  oca import              brings in the presets of an installed Creative App\n")?
+        return
+    }
+    let current: Option<Current> = current_of(kind)
+    if current is .Some(c) {
+        say("${oca.presets.title(kind)}s (${all.len()}), * = what the ${oca.proto.output_name(c.output)} are set to now\n")?
+    } else {
+        say("${oca.presets.title(kind)}s (${all.len()})\n")?
+    }
+    for p in all {
+        let in_use: bool = if current is .Some(c) { oca.presets.matches(p.for_output(c.output).view_of(), c.items.view_of()) } else { false }
+        say("${if in_use { "  * " } else { "    " }}${p.name}\n")?
+    }
+}
+
+priv fn preset_apply(kind: str, root: str, name: str, both: bool) needs { oca.hid.HidSys, std.Unsafe, oca.audio.AudioSys, std.sys.Stdio, std.sys.Fs } fails { oca.hid.HidError, oca.device.NoDevice, oca.device.NoReply, oca.device.Refused, oca.store.Missing, oca.store.BadFile, std.sys.IoError } {
+    let preset: oca.store.Preset = oca.presets.find(root, kind, name)?
+    let link: oca.device.Link = oca.device.connect()?
+    let done: oca.settings.Applied = oca.settings.Applied { changed: 0u64, skipped: [] }
+    // Visiting the other output would let whatever is playing be heard there for a moment.
+    let hushed: str = if both { oca.volume.hush() } else { "" }
+    defer oca.volume.unhush(hushed)
+    let waiting: Option<oca.proto.Output> = oca.presets.apply(mut link, root, preset, both, mut done)?
+    oca.device.close(link)
+    say("${oca.presets.title(kind)} '${preset.name}' applied, ${done.changed} settings changed\n")?
+    if waiting is .Some(o) {
+        say("the ${oca.proto.output_name(o)} get their part when you next switch to them with oca (--both writes it now)\n")?
+    }
+    for s in done.skipped {
+        say("skipped $s\n")?
+    }
+}
+
+priv fn preset_save(kind: str, root: str, name: str, both: bool) needs { oca.hid.HidSys, std.Unsafe, oca.audio.AudioSys, std.sys.Stdio, std.sys.Fs } fails { oca.hid.HidError, oca.device.NoDevice, oca.device.NoReply, oca.device.Refused, std.sys.IoError } {
+    let link: oca.device.Link = oca.device.connect()?
+    let waited: oca.settings.Applied = oca.settings.Applied { changed: 0u64, skipped: [] }
+    oca.presets.settle(mut link, root, mut waited)?
+    let hushed: str = if both { oca.volume.hush() } else { "" }
+    defer oca.volume.unhush(hushed)
+    let preset: oca.store.Preset = oca.presets.snapshot(mut link, kind, name, both)?
+    oca.device.close(link)
+    oca.store.save(root, preset)?
+    say("${oca.presets.title(kind)} '$name' saved as ${oca.store.path_of(root, kind, name)}\n")?
+}
+
+priv fn preset(args: Vec<str>) needs { oca.hid.HidSys, std.Unsafe, oca.audio.AudioSys, std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { oca.hid.HidError, oca.device.NoDevice, oca.device.NoReply, oca.device.Refused, oca.store.Missing, oca.store.BadFile, oca.proto.BadValue, std.sys.IoError } {
+    let kind: str = args[0u64].clone()
+    let root: str = oca.store.root()
+    let both: bool = has_flag(args.view_of(), "--both")
+    let words: Vec<str> = plain_words(args.view_of(), 1u64)
+    if words.is_empty() || (words.len() == 1u64 && words[0u64] == "list") {
+        preset_list(kind, root)?
+        return
+    }
+    let rest: Vec<str> = plain_words(words.view_of(), 1u64)
+    match words[0u64] {
+        "save" => {
+            // A profile is the whole device, so it always holds both outputs.
+            preset_save(kind, root, valid_name(name_of(rest.view_of()))?, both || kind == "profile")?
+        },
+        "show" => {
+            let found: oca.store.Preset = oca.presets.find(root, kind, name_of(rest.view_of()))?
+            say("${oca.presets.title(kind)} '${found.name}'\n")?
+            for line in move oca.presets.describe(found) {
+                say("$line\n")?
+            }
+        },
+        "delete" => {
+            let name: str = name_of(rest.view_of())
+            oca.store.delete(root, kind, name)?
+            say("${oca.presets.title(kind)} '$name' deleted\n")?
+        },
+        "rename" => {
+            let at: u64 = loop (i: u64 = 0u64) {
+                if i >= rest.len() || rest[i] == "to" {
+                    break i
+                }
+                continue(i + 1u64)
+            }
+            if at == 0u64 || at + 1u64 >= rest.len() {
+                fail oca.proto.BadValue { text: name_of(rest.view_of()), want: "<old name> to <new name>" }
+            }
+            let from: str = name_of(rest.view_of()[0u64..at])
+            let to: str = valid_name(name_of(rest.view_of()[at + 1u64..rest.len()]))?
+            oca.store.rename(root, kind, from, to)?
+            say("${oca.presets.title(kind)} '$from' is now '$to'\n")?
+        },
+        _ => {
+            preset_apply(kind, root, name_of(words.view_of()), both)?
+        },
+    }
+}
+
+priv fn import(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let root: str = oca.store.root()
+    let words: Vec<str> = plain_words(args.view_of(), 1u64)
+    let folders: Vec<str> = if words.is_empty() { oca.creative.default_folders() } else { [name_of(words.view_of())] }
+    let sum: oca.creative.Summary = oca.creative.import_from(folders.view_of(), root, has_flag(args.view_of(), "--replace"))?
+    if sum.saved + sum.kept == 0u64 {
+        say("found no Creative App presets in:\n")?
+        for f in folders {
+            say("  $f\n")?
+        }
+        return 1u8
+    }
+    say("imported ${sum.saved} presets into $root\n")?
+    if sum.kept > 0u64 {
+        say("${sum.kept} were already there and left alone (--replace overwrites them)\n")?
+    }
+    for path in sum.unreadable {
+        say("could not read $path\n")?
+    }
+    0u8
+}
+
+priv fn pending(args: Vec<str>) needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let root: str = oca.store.root()
+    if args.len() > 1u64 && args[1u64] == "clear" {
+        oca.presets.clear_pending(root)?
+        say("nothing is waiting any more\n")?
+        return
+    }
+    let lines: Vec<str> = oca.presets.describe(oca.presets.pending(root))
+    if lines.is_empty() {
+        say("nothing is waiting\n")?
+        return
+    }
+    say("waiting until that output is active:\n")?
+    for line in lines {
+        say("$line\n")?
+    }
+}
+
+priv fn list() needs { oca.hid.HidSys, std.Unsafe, oca.audio.AudioSys, std.sys.Stdio } fails { oca.hid.HidError, oca.device.NoDevice, oca.device.NoReply, oca.device.Refused, std.sys.IoError } {
+    let link: oca.device.Link = oca.device.connect()?
+    let rows: Vec<oca.settings.Row> = all_rows(mut link)?
+    print_rows(rows.view_of(), "", true)?
+    oca.device.close(link)
+}
+
+priv fn info() needs { oca.hid.HidSys, std.sys.Stdio } fails { oca.hid.HidError, oca.device.NoDevice, oca.device.NoReply, oca.device.Refused, std.sys.IoError } {
+    let link: oca.device.Link = oca.device.connect()?
+    let id: oca.proto.Identity = oca.device.identity(mut link)?
+    say("${pad("model", 12u64)}Sound Blaster G8 (USB ${hex4(id.vendor)}:${hex4(id.product)}, hardware revision ${id.hardware_revision})\n")?
+    say("${pad("firmware", 12u64)}${oca.device.firmware(mut link)?}\n")?
+    let serial: str = try { oca.device.serial(mut link)? } catch {
+        oca.device.Refused { .. } | oca.device.NoReply { .. } => "not reported",
+        _ => ?,
+    }
+    say("${pad("serial", 12u64)}$serial\n")?
+    say("${pad("effects", 12u64)}${std.text.join(oca.proto.effect_names(oca.device.effects(mut link)?), ", ")}\n")?
+    let features: oca.device.Features = oca.device.features(mut link)?
+    say("${pad("options", 12u64)}${oca.proto.feature_list(features.supported)}\n")?
+    let names: Vec<str> = []
+    for id in move oca.device.filters(mut link)? {
+        names.push(oca.proto.filter_name(id))
+    }
+    say("${pad("filters", 12u64)}${std.text.join(names, ", ")}\n")?
+    oca.device.close(link)
+}
+
+priv fn reset() needs { oca.hid.HidSys, std.sys.Stdio } fails { oca.hid.HidError, oca.device.NoDevice, oca.device.NoReply, oca.device.Refused, std.sys.IoError } {
+    let link: oca.device.Link = oca.device.connect()?
+    oca.device.factory_reset(mut link)?
+    say("the device accepted the factory reset\n")?
+    oca.device.close(link)
+}
+
+priv fn devices() needs { oca.hid.HidSys, std.sys.Stdio } fails { oca.hid.HidError, oca.device.NoDevice, std.sys.IoError } {
+    let found: Vec<oca.hid.Interface> = oca.hid.find(oca.device.G8_ID)?
+    if found.is_empty() {
+        fail oca.device.NoDevice {}
+    }
+    for d in found {
+        let role: str = if d.usage_page == oca.device.VENDOR_USAGE_PAGE { "control" } else { "other" }
+        say("$role  usage ${d.usage_page}:${d.usage}  in ${d.in_len}  out ${d.out_len}  feature ${d.feature_len}\n  ${d.path}\n")?
+    }
+}
+
+priv fn report_line(prefix: str, report: [u8]) -> str {
+    let meaning: str = oca.proto.explain(report)
+    let note: str = if meaning.is_empty() { "" } else { "   # $meaning" }
+    "$prefix${hex_spaced(report[0u64..trimmed_len(report)])}$note\n"
+}
+
+/// Prints every report the control interface sends for `seconds`. Never writes to the device.
+/// If the device drops off the bus it waits for it to come back.
+priv fn listen(seconds: u64) needs { oca.hid.HidSys, std.sys.Stdio } fails { oca.hid.HidError, std.sys.IoError } {
+    let t0: u64 = std.perf.now_ns()
+    let deadline: u64 = t0 + seconds * 1_000_000_000u64
+    let count: u64 = 0u64
+    let announced_wait: bool = false
+    say("listening for ${seconds}s on the control interface (read-only)\n")?
+    while std.perf.now_ns() < deadline {
+        let opened: Option<oca.hid.Device> = try { .Some(oca.device.open_control(oca.hid.ACCESS_READ)?) } catch {
+            oca.device.NoDevice { .. } | oca.hid.HidError { .. } => .None,
+        }
+        let .Some(dev) = opened else {
+            if !announced_wait {
+                say("device not available, waiting for it\n")?
+                announced_wait = true
+            }
+            oca.hid.sleep_ms(250u32)
+            continue
+        }
+        announced_wait = false
+        let buf: Vec<u8> = Vec.filled(dev.in_len, 0u8)
+        let ov: Vec<u64> = oca.hid.new_overlapped()
+        let lost: bool = false
+        while !lost && std.perf.now_ns() < deadline {
+            let read: Result<u64, oca.hid.HidError> = try oca.hid.read_report(dev, mut buf, mut ov, 200u32)
+            match read {
+                .Ok(n) => {
+                    if n > 0u64 {
+                        count += 1u64
+                        let ms: u64 = (std.perf.now_ns() - t0) / 1_000_000u64
+                        say(report_line("$ms ms  ", buf.view_of()[0u64..n]))?
+                    }
+                },
+                .Err(e) => {
+                    if e.code != oca.device.ERROR_DEVICE_NOT_CONNECTED {
+                        oca.hid.close(dev)
+                        fail e
+                    }
+                    let ms: u64 = (std.perf.now_ns() - t0) / 1_000_000u64
+                    say("$ms ms  device disconnected\n")?
+                    lost = true
+                },
+            }
+        }
+        oca.hid.close(dev)
+    }
+    say("done: $count reports\n")?
+}
+
+/// Sends one request given as hex (`<command> <payload...>`) and prints what the device answers.
+/// For exploring the protocol; the length byte is filled in.
+priv fn raw(words: Vec<str>) needs { oca.hid.HidSys, std.sys.Stdio } fails { oca.hid.HidError, oca.device.NoDevice, oca.proto.BadValue, std.sys.IoError } {
+    let hex: str = ""
+    for i in 1u64..words.len() {
+        hex.push(words[i])
+    }
+    let decoded: Result<Vec<u8>, std.Malformed> = try std.enc.hex_decode_vec(hex)
+    let bytes: Vec<u8> = match decoded {
+        .Ok(b) => b,
+        .Err(_) => fail oca.proto.BadValue { text: hex.clone(), want: "hex bytes: a command, then its payload" },
+    }
+    if bytes.is_empty() || bytes.len() > oca.proto.MAX_PAYLOAD + 1u64 {
+        fail oca.proto.BadValue { text: hex.clone(), want: "1 to 62 hex bytes: a command, then its payload" }
+    }
+    let request: Vec<u8> = oca.proto.report_of(bytes[0u64], bytes.view_of()[1u64..bytes.len()])
+    let link: oca.device.Link = oca.device.connect()?
+    say(report_line("> ", request.view_of()[0u64..3u64 + bytes.len()]))?
+    let sent: u64 = oca.hid.write_report(link.dev, request.view_of(), mut link.ov, 500u32)?
+    // Stop once the device has been quiet for a moment, or after two seconds at most.
+    let start: u64 = std.perf.now_ns()
+    let quiet_since: u64 = start
+    while sent > 0u64 && std.perf.now_ns() - start < 2_000_000_000u64 && std.perf.now_ns() - quiet_since < 300_000_000u64 {
+        let n: u64 = oca.hid.read_report(link.dev, mut link.buf, mut link.ov, 50u32)?
+        if n > 0u64 {
+            quiet_since = std.perf.now_ns()
+            say(report_line("< ", link.buf.view_of()[0u64..n]))?
+        }
+    }
+    oca.device.close(link)
+}
+
+
+/// Whether this program was started under the name of its windowed copy.
+priv fn started_as_window() -> bool needs { std.sys.Env } {
+    let name: Option<std.bytes.Bytes> = std.os.argv0_bytes()
+    if name is .Some(n) {
+        let text: str = n.to_str() ?? ""
+        return window_name(text)
+    }
+    false
+}
+
+/// What the window was asked for on the command line.
+pub struct WindowAsk {
+    /// The page to open on, by name; empty for the first.
+    tab: str,
+    /// Whether to draw with the processor instead of the graphics card.
+    software: bool,
+}
+
+/// Reads the window's arguments: `--software` anywhere among them, and a page name.
+pub fn window_ask(args: [str]) -> WindowAsk {
+    let ask: WindowAsk = WindowAsk { tab: "", software: false }
+    for a in args {
+        if a == "--software" {
+            ask.software = true
+        } else {
+            ask.tab = a.clone()
+        }
+    }
+    ask
+}
+
+/// Whether a program path names the windowed copy, `oca-ui`.
+pub fn window_name(path: str) -> bool {
+    let lower: str = std.text.lower(path)
+    lower.ends_with("oca-ui.exe") || lower.ends_with("oca-ui")
+}
+
+priv fn run() -> u8 needs { ui.WindowHost, oca.hid.HidSys, std.Unsafe, oca.audio.AudioSys, std.sys.Stdio, std.sys.Env, std.sys.Fs, oca.mem.MemSys } fails { oca.audio.AudioError, oca.hid.HidError, oca.device.NoDevice, oca.device.NoReply, oca.device.Refused, oca.settings.Unknown, oca.proto.BadValue, oca.store.Missing, oca.store.BadFile, std.sys.IoError } {
+    let args: Vec<str> = std.os.args()
+    // oca-ui.exe is this same program marked as a Windows application: it has no console to
+    // print to, so it opens the window whatever it is given.
+    if started_as_window() {
+        let ask: WindowAsk = window_ask(args.view_of())
+        return oca.gui.run(oca.gui.tab_named(ask.tab), ask.software)
+    }
+    if args.is_empty() {
+        say(USAGE)?
+        return 2u8
+    }
+    match args[0u64] {
+        "ui" => {
+            let ask: WindowAsk = window_ask(args.view_of()[1u64..args.len()])
+            oca.gui.run(oca.gui.tab_named(ask.tab), ask.software)
+        },
+        "get" | "status" => {
+            get(args)?
+            0u8
+        },
+        "set" => {
+            if args.len() < 3u64 || args.len() % 2u64 != 1u64 {
+                say(USAGE)?
+                return 2u8
+            }
+            set(mut args)?
+            0u8
+        },
+        "output" => {
+            output(args)?
+            0u8
+        },
+        "list" => {
+            list()?
+            0u8
+        },
+        "eq" | "mic-eq" | "voice" | "mode" | "profile" => {
+            preset(args)?
+            0u8
+        },
+        "import" => import(args)?,
+        "pending" => {
+            pending(args)?
+            0u8
+        },
+        "volume" => {
+            get(["get", "volume"])?
+            0u8
+        },
+        "format" => {
+            format(args)?
+            0u8
+        },
+        "info" => {
+            info()?
+            0u8
+        },
+        "reset" => {
+            if args.len() != 2u64 || args[1u64] != "--yes" {
+                say("This restores the sound card's own settings to factory defaults.\nRun 'oca reset --yes' to do it.\n")?
+                return 2u8
+            }
+            reset()?
+            0u8
+        },
+        "devices" => {
+            devices()?
+            0u8
+        },
+        "listen" => {
+            let seconds: u64 = if args.len() > 1u64 { std.num.parse_u64(args[1u64]) ?? 30u64 } else { 30u64 }
+            listen(seconds)?
+            0u8
+        },
+        "raw" => {
+            raw(args)?
+            0u8
+        },
+        _ => {
+            say(USAGE)?
+            2u8
+        },
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, oca.hid.HidSys, std.Unsafe, oca.audio.AudioSys, ui.WindowHost, oca.mem.MemSys } {
+        try { run()? } catch {
+            oca.device.NoDevice { .. } => {
+                std.sys.Stdio.eprintln("oca: no Sound Blaster G8 found")
+                1u8
+            },
+            oca.device.NoReply { what } => {
+                std.sys.Stdio.eprintln("oca: the device did not answer for '$what'")
+                1u8
+            },
+            oca.device.Refused { what, status } => {
+                std.sys.Stdio.eprintln("oca: the device refused '$what': ${oca.proto.status_text(status)}")
+                1u8
+            },
+            oca.settings.Unknown { name } => {
+                std.sys.Stdio.eprintln("oca: unknown setting '$name' (run 'oca list')")
+                2u8
+            },
+            oca.proto.BadValue { text, want } => {
+                std.sys.Stdio.eprintln("oca: '$text' is not valid here, expected $want")
+                2u8
+            },
+            oca.store.Missing { kind, name } => {
+                std.sys.Stdio.eprintln("oca: no ${oca.presets.title(kind)} named '$name' (run 'oca $kind' to list them)")
+                2u8
+            },
+            oca.store.BadFile { path } => {
+                std.sys.Stdio.eprintln("oca: $path is not a preset file")
+                1u8
+            },
+            oca.audio.AudioError { op, code } => {
+                std.sys.Stdio.eprintln("oca: Windows audio call $op failed with code $code")
+                1u8
+            },
+            oca.hid.HidError { op, code } => {
+                std.sys.Stdio.eprintln("oca: $op failed with code $code")
+                1u8
+            },
+            std.sys.IoError { .. } => 1u8,
+        }
+    }
+}
+
+test "hex_spaced formats bytes" {
+    assert hex_spaced([0x5au8, 0x00u8, 0xffu8]) == "5a 00 ff"
+    assert hex_spaced([]) == ""
+}
+
+test "trimmed_len drops trailing zeros only" {
+    assert trimmed_len([1u8, 0u8, 2u8, 0u8, 0u8]) == 3u64
+    assert trimmed_len([0u8, 0u8]) == 0u64
+    assert trimmed_len([]) == 0u64
+}
+
+test "pad fills to the column and never truncates" {
+    assert pad("eq", 5u64) == "eq   "
+    assert pad("crystalizer", 4u64) == "crystalizer"
+}
+
+test "command words are split from flags and joined into names" {
+    let args: Vec<str> = ["eq", "bass", "--both", "boost"]
+    assert has_flag(args.view_of(), "--both") && !has_flag(args.view_of(), "--replace")
+    let words: Vec<str> = plain_words(args.view_of(), 1u64)
+    assert words.len() == 2u64
+    assert name_of(words.view_of()) == "bass boost"
+    assert name_of([]) == ""
+}
+
+test "knows the windowed copy by its name" {
+    assert window_name("D:\\Apps\\OCA-UI.exe")
+    assert window_name("oca-ui")
+    assert !window_name("C:\\tools\\oca.exe")
+}
+
+test "reads the window's arguments" {
+    let plain: WindowAsk = window_ask(["equalizer"])
+    assert plain.tab == "equalizer" && !plain.software
+    let lean: WindowAsk = window_ask(["--software", "mixer"])
+    assert lean.tab == "mixer" && lean.software
+    let other: WindowAsk = window_ask(["mixer", "--software"])
+    assert other.tab == "mixer" && other.software
+    let none: WindowAsk = window_ask([])
+    assert none.tab == "" && !none.software
+}
+
+test "report lines carry the bytes and their meaning" {
+    assert report_line("< ", [0x00u8, 0x5au8, 0x2cu8, 0x05u8, 0x01u8, 0x04u8, 0x00u8, 0x00u8, 0x00u8]) == "< 00 5a 2c 05 01 04   # output = headphones\n"
+    assert report_line("> ", [0x00u8, 0x5au8, 0x6eu8, 0x00u8]) == "> 00 5a 6e\n"
+}

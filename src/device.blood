@@ -1,0 +1,437 @@
+/// A session with a Sound Blaster's control interface: requests, replies, and one function per
+/// thing the device can be asked to do.
+namespace oca.device
+
+/// Sound Blaster G8: USB vendor 041E, product 329B.
+pub const G8_ID: str = "vid_041e&pid_329b"
+/// The control channel is a vendor-defined HID collection on this usage page.
+pub const VENDOR_USAGE_PAGE: u16 = 0xFF01u16
+/// Win32 `ERROR_DEVICE_NOT_CONNECTED`: the device dropped off the bus.
+pub const ERROR_DEVICE_NOT_CONNECTED: u32 = 1167u32
+/// How long the device gets to answer one request.
+priv const REPLY_WINDOW_NS: u64 = 600_000_000u64
+
+/// No Sound Blaster G8 control interface is present.
+@derive(Copy)
+pub struct NoDevice {}
+
+/// The device accepted nothing, or did not answer in time.
+pub struct NoReply {
+    what: str,
+}
+
+/// The device answered that it will not do this.
+pub struct Refused {
+    what: str,
+    status: u8,
+}
+
+/// An open control interface with its reusable I/O buffers.
+pub struct Link {
+    dev: oca.hid.Device,
+    buf: Vec<u8>,
+    ov: Vec<u64>,
+}
+
+pub fn open_control(access: u32) -> oca.hid.Device needs { oca.hid.HidSys } fails { oca.hid.HidError, NoDevice } {
+    let found: Vec<oca.hid.Interface> = oca.hid.find(G8_ID)?
+    for d in found {
+        if d.usage_page == VENDOR_USAGE_PAGE {
+            return oca.hid.open(d, access)?
+        }
+    }
+    fail NoDevice {}
+}
+
+pub fn connect() -> Link needs { oca.hid.HidSys } fails { oca.hid.HidError, NoDevice } {
+    let dev: oca.hid.Device = open_control(oca.hid.ACCESS_READ_WRITE)?
+    Link { dev, buf: Vec.filled(dev.in_len, 0u8), ov: oca.hid.new_overlapped() }
+}
+
+pub fn close(link: Link) needs { oca.hid.HidSys } {
+    oca.hid.close(link.dev)
+}
+
+/// A link to nothing, for holding the place of one that is not open yet.
+pub fn Link.none() -> Link {
+    Link { dev: oca.hid.Device { handle: 0u64, event: 0u64, in_len: 0u64, out_len: 0u64 }, buf: [], ov: [] }
+}
+
+/// Whether the device has sent anything since it was last read. Reads and drops what there is,
+/// without waiting: a cheap way to learn that something changed on the device.
+pub fn heard(mut link: Link) -> bool needs { oca.hid.HidSys } fails { oca.hid.HidError } {
+    let any: bool = false
+    for _ in 0u64..96u64 {
+        let n: u64 = oca.hid.read_report(link.dev, mut link.buf, mut link.ov, 1u32)?
+        if n == 0u64 {
+            break
+        }
+        any = true
+    }
+    any
+}
+
+/// Closes the link and opens a new one, waiting up to `wait_ms` for the device to come back.
+/// Some settings make the device restart its USB connection.
+pub fn reconnect(mut link: Link, wait_ms: u64) needs { oca.hid.HidSys } fails { NoDevice } {
+    oca.hid.close(link.dev)
+    let deadline: u64 = std.perf.now_ns() + wait_ms * 1_000_000u64
+    loop {
+        let opened: Option<oca.hid.Device> = try { .Some(open_control(oca.hid.ACCESS_READ_WRITE)?) } catch {
+            NoDevice { .. } | oca.hid.HidError { .. } => .None,
+        }
+        match opened {
+            .Some(dev) => {
+                link.dev = dev
+                return
+            },
+            .None => {
+                if std.perf.now_ns() >= deadline {
+                    fail NoDevice {}
+                }
+                oca.hid.sleep_ms(200u32)
+            },
+        }
+    }
+}
+
+/// Sends `request`, then reads reports until `parse` recognises one. Reports about anything
+/// else are skipped: the device also reports changes on its own, and another program may be
+/// talking to it at the same time.
+pub fn ask<T>(mut link: Link, request: [u8], what: str, parse: [u8] -> Option<T>) -> T needs { oca.hid.HidSys } fails { oca.hid.HidError, NoReply, Refused } {
+    let sent: u64 = oca.hid.write_report(link.dev, request, mut link.ov, 500u32)?
+    if sent == 0u64 {
+        fail NoReply { what: what.clone() }
+    }
+    let command: u8 = request[2u64]
+    let deadline: u64 = std.perf.now_ns() + REPLY_WINDOW_NS
+    while std.perf.now_ns() < deadline {
+        let n: u64 = oca.hid.read_report(link.dev, mut link.buf, mut link.ov, 100u32)?
+        if n == 0u64 {
+            continue
+        }
+        let found: Option<T> = parse(link.buf.view_of()[0u64..n])
+        match move found {
+            .Some(v) => {
+                return v
+            },
+            .None => {},
+        }
+        let ack: Option<oca.proto.Ack> = oca.proto.parse_ack(link.buf.view_of()[0u64..n])
+        if ack is .Some(a) {
+            if a.command == command && !a.ok() {
+                fail Refused { what: what.clone(), status: a.status }
+            }
+        }
+    }
+    fail NoReply { what: what.clone() }
+}
+
+priv fn ack_for(report: [u8], command: u8) -> Option<oca.proto.Ack> {
+    let ack: Option<oca.proto.Ack> = oca.proto.parse_ack(report)
+    if ack is .Some(a) {
+        if a.command == command {
+            return .Some(a)
+        }
+    }
+    .None
+}
+
+/// Sends a request whose only answer is an acknowledgement, and waits for the device to accept it.
+pub fn command(mut link: Link, request: [u8], what: str) needs { oca.hid.HidSys } fails { oca.hid.HidError, NoReply, Refused } {
+    let wanted: u8 = request[2u64]
+    let ack: oca.proto.Ack = ask(mut link, request, what, { r => ack_for(r, wanted) })?
+    if !ack.ok() {
+        fail Refused { what: what.clone(), status: ack.status }
+    }
+}
+
+/// Reads and discards reports until the device has been quiet for `quiet_ms`.
+pub fn drain(mut link: Link, quiet_ms: u64) needs { oca.hid.HidSys } fails { oca.hid.HidError } {
+    let start: u64 = std.perf.now_ns()
+    let quiet_since: u64 = start
+    while std.perf.now_ns() - quiet_since < quiet_ms * 1_000_000u64 && std.perf.now_ns() - start < 2_000_000_000u64 {
+        let n: u64 = oca.hid.read_report(link.dev, mut link.buf, mut link.ov, 20u32)?
+        if n > 0u64 {
+            quiet_since = std.perf.now_ns()
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Effects
+
+priv fn value_in(report: [u8], module: u8, id: u8) -> Option<f32> {
+    let found: Option<oca.proto.Value> = oca.proto.value_of(report, module, id)
+    if found is .Some(v) {
+        return .Some(v.value)
+    }
+    .None
+}
+
+pub fn read_param(mut link: Link, param: oca.proto.Param) -> f32 needs { oca.hid.HidSys } fails { oca.hid.HidError, NoReply, Refused } {
+    let request: Vec<u8> = oca.proto.get_request(param.module, param.id)
+    let module: u8 = param.module
+    let id: u8 = param.id
+    ask(mut link, request.view_of(), param.name, { r => value_in(r, module, id) })?
+}
+
+/// Writes a raw value and returns the value the device then reports.
+pub fn write_param(mut link: Link, param: oca.proto.Param, value: f32) -> f32 needs { oca.hid.HidSys } fails { oca.hid.HidError, NoReply, Refused } {
+    let request: Vec<u8> = oca.proto.set_request(param.module, param.id, value)
+    let module: u8 = param.module
+    let id: u8 = param.id
+    ask(mut link, request.view_of(), param.name, { r => value_in(r, module, id) })?
+}
+
+priv fn values_for(report: [u8], batch: [oca.proto.Param]) -> Option<Vec<oca.proto.Value>> {
+    let values: Vec<oca.proto.Value> = oca.proto.parse_values(report)
+    if values.len() != batch.len() {
+        return .None
+    }
+    for i in 0..batch.len() {
+        if values[i].module != batch[i].module || values[i].id != batch[i].id {
+            return .None
+        }
+    }
+    .Some(values)
+}
+
+/// Reads many parameters with as few requests as possible. The result is parallel to `wanted`.
+pub fn read_params(mut link: Link, wanted: [oca.proto.Param]) -> Vec<f32> needs { oca.hid.HidSys } fails { oca.hid.HidError, NoReply, Refused } {
+    let out: Vec<f32> = []
+    let start: u64 = 0u64
+    while start < wanted.len() {
+        let end: u64 = std.num.min(start + oca.proto.MAX_VALUES, wanted.len())
+        let batch: [oca.proto.Param] = wanted[start..end]
+        let request: Vec<u8> = oca.proto.get_many_request(batch)
+        let values: Vec<oca.proto.Value> = ask(mut link, request.view_of(), batch[0u64].name, { r => values_for(r, batch) })?
+        for v in values {
+            out.push(v.value)
+        }
+        start = end
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Output
+
+pub fn output(mut link: Link) -> oca.proto.Output needs { oca.hid.HidSys } fails { oca.hid.HidError, NoReply, Refused } {
+    let request: Vec<u8> = oca.proto.output_request()
+    ask(mut link, request.view_of(), "output", { r => oca.proto.parse_output(r) })?
+}
+
+/// Switches playback to `target`. The device then reports every effect value of that output;
+/// those reports are read and dropped here.
+pub fn select_output(mut link: Link, target: oca.proto.Output) -> oca.proto.Output needs { oca.hid.HidSys } fails { oca.hid.HidError, NoReply, Refused } {
+    let request: Vec<u8> = oca.proto.output_select(target)
+    let active: oca.proto.Output = ask(mut link, request.view_of(), "output", { r => oca.proto.parse_output(r) })?
+    drain(mut link, 150u64)?
+    active
+}
+
+// ---------------------------------------------------------------------------------------------
+// Switches
+
+/// The device's switches and which of them are on.
+pub struct Switches {
+    ids: Vec<u16>,
+    mask: u64,
+}
+
+pub fn Switches.is_on(s: Switches, which: oca.proto.Switch) -> Option<bool> {
+    oca.proto.switch_is_on(s.ids.view_of(), s.mask, which)
+}
+
+priv fn switch_ids_in(report: [u8]) -> Option<Vec<u16>> {
+    let ids: Vec<u16> = oca.proto.parse_switch_support(report)
+    if ids.is_empty() { .None } else { .Some(ids) }
+}
+
+pub fn switches(mut link: Link) -> Switches needs { oca.hid.HidSys } fails { oca.hid.HidError, NoReply, Refused } {
+    let support: Vec<u8> = oca.proto.switch_support_request()
+    let ids: Vec<u16> = ask(mut link, support.view_of(), "switches", { r => switch_ids_in(r) })?
+    let state: Vec<u8> = oca.proto.switch_state_request()
+    let mask: u64 = ask(mut link, state.view_of(), "switches", { r => oca.proto.parse_switch_state(r) })?
+    Switches { ids, mask }
+}
+
+/// Turns a switch on or off. The device reports the effect values this changes; they are dropped here.
+pub fn set_switch(mut link: Link, which: oca.proto.Switch, on: bool) needs { oca.hid.HidSys } fails { oca.hid.HidError, NoReply, Refused } {
+    let request: Vec<u8> = oca.proto.switch_set(which, on)
+    command(mut link, request.view_of(), oca.proto.switch_name(which))?
+    drain(mut link, 120u64)?
+}
+
+// ---------------------------------------------------------------------------------------------
+// Features
+
+/// Which device-wide options exist and which are on.
+@derive(Copy, Eq)
+pub struct Features {
+    supported: u32,
+    on: u32,
+}
+
+pub fn features(mut link: Link) -> Features needs { oca.hid.HidSys } fails { oca.hid.HidError, NoReply, Refused } {
+    let support: Vec<u8> = oca.proto.feature_support_request()
+    let supported: u32 = ask(mut link, support.view_of(), "features", { r => oca.proto.parse_feature_support(r) })?
+    let state: Vec<u8> = oca.proto.feature_state_request()
+    let on: u32 = ask(mut link, state.view_of(), "features", { r => oca.proto.parse_feature_state(r) })?
+    Features { supported, on }
+}
+
+pub fn set_feature(mut link: Link, f: oca.proto.Feature, on: bool) needs { oca.hid.HidSys } fails { oca.hid.HidError, NoReply, Refused } {
+    let request: Vec<u8> = oca.proto.feature_set(f.bit, on)
+    command(mut link, request.view_of(), f.name)?
+}
+
+// ---------------------------------------------------------------------------------------------
+// Audio filter
+
+priv fn filter_ids_in(report: [u8]) -> Option<Vec<u16>> {
+    let ids: Vec<u16> = oca.proto.parse_filter_support(report)
+    if ids.is_empty() { .None } else { .Some(ids) }
+}
+
+/// The filters the device offers.
+pub fn filters(mut link: Link) -> Vec<u16> needs { oca.hid.HidSys } fails { oca.hid.HidError, NoReply, Refused } {
+    let request: Vec<u8> = oca.proto.filter_support_request()
+    ask(mut link, request.view_of(), "filter", { r => filter_ids_in(r) })?
+}
+
+pub fn filter(mut link: Link) -> u16 needs { oca.hid.HidSys } fails { oca.hid.HidError, NoReply, Refused } {
+    let request: Vec<u8> = oca.proto.filter_request()
+    ask(mut link, request.view_of(), "filter", { r => oca.proto.parse_filter(r) })?
+}
+
+pub fn set_filter(mut link: Link, id: u16) needs { oca.hid.HidSys } fails { oca.hid.HidError, NoReply, Refused } {
+    let request: Vec<u8> = oca.proto.filter_set(id)
+    command(mut link, request.view_of(), "filter")?
+}
+
+// ---------------------------------------------------------------------------------------------
+// Mixer
+
+/// One of the device's own level controls.
+pub struct MixerControl {
+    index: u8,
+    name: str,
+    min: u16,
+    max: u16,
+    step: u16,
+    level: u16,
+    muted: bool,
+}
+
+priv fn kinds_in(report: [u8]) -> Option<Vec<u8>> {
+    let kinds: Vec<u8> = oca.proto.parse_mixer_info(report)
+    if kinds.is_empty() { .None } else { .Some(kinds) }
+}
+
+priv fn ranges_in(report: [u8]) -> Option<Vec<oca.proto.MixerRange>> {
+    let ranges: Vec<oca.proto.MixerRange> = oca.proto.parse_mixer_ranges(report)
+    if ranges.is_empty() { .None } else { .Some(ranges) }
+}
+
+priv fn level_in(report: [u8], index: u8) -> Option<u16> {
+    let found: Option<oca.proto.MixerLevel> = oca.proto.parse_mixer_level(report)
+    if found is .Some(l) {
+        if l.index == index {
+            return .Some(l.level)
+        }
+    }
+    .None
+}
+
+priv fn mute_in(report: [u8], index: u8) -> Option<bool> {
+    let found: Option<oca.proto.MixerMute> = oca.proto.parse_mixer_mute(report)
+    if found is .Some(m) {
+        if m.index == index {
+            return .Some(m.muted)
+        }
+    }
+    .None
+}
+
+pub fn mixer_level(mut link: Link, index: u8) -> u16 needs { oca.hid.HidSys } fails { oca.hid.HidError, NoReply, Refused } {
+    let request: Vec<u8> = oca.proto.mixer_level_request(index)
+    ask(mut link, request.view_of(), "mixer level", { r => level_in(r, index) })?
+}
+
+pub fn mixer_mute(mut link: Link, index: u8) -> bool needs { oca.hid.HidSys } fails { oca.hid.HidError, NoReply, Refused } {
+    let request: Vec<u8> = oca.proto.mixer_mute_request(index)
+    ask(mut link, request.view_of(), "mixer mute", { r => mute_in(r, index) })?
+}
+
+/// Every mixer control with its range and current state.
+pub fn mixer(mut link: Link) -> Vec<MixerControl> needs { oca.hid.HidSys } fails { oca.hid.HidError, NoReply, Refused } {
+    let info: Vec<u8> = oca.proto.mixer_info_request()
+    let kinds: Vec<u8> = ask(mut link, info.view_of(), "mixer", { r => kinds_in(r) })?
+    let out: Vec<MixerControl> = []
+    let start: u64 = 0u64
+    while start < kinds.len() {
+        let end: u64 = std.num.min(start + 8u64, kinds.len())
+        let indices: Vec<u8> = []
+        for i in start..end {
+            indices.push(i.to_u8())
+        }
+        let request: Vec<u8> = oca.proto.mixer_range_request(indices.view_of())
+        let ranges: Vec<oca.proto.MixerRange> = ask(mut link, request.view_of(), "mixer ranges", { r => ranges_in(r) })?
+        for r in ranges {
+            if r.index.to_u64() < kinds.len() {
+                let level: u16 = mixer_level(mut link, r.index)?
+                let muted: bool = mixer_mute(mut link, r.index)?
+                out.push(MixerControl { index: r.index, name: oca.proto.mixer_name(kinds[r.index.to_u64()]), min: r.min, max: r.max, step: r.step, level, muted })
+            }
+        }
+        start = end
+    }
+    out
+}
+
+pub fn set_mixer_level(mut link: Link, index: u8, level: u16) needs { oca.hid.HidSys } fails { oca.hid.HidError, NoReply, Refused } {
+    let request: Vec<u8> = oca.proto.mixer_level_set(index, level)
+    command(mut link, request.view_of(), "mixer level")?
+}
+
+/// Mutes or unmutes a mixer control. The device does not acknowledge this request; read the
+/// state back with `mixer_mute` to confirm it.
+pub fn set_mixer_mute(mut link: Link, index: u8, muted: bool) needs { oca.hid.HidSys } fails { oca.hid.HidError, NoReply } {
+    let request: Vec<u8> = oca.proto.mixer_mute_set(index, muted)
+    let sent: u64 = oca.hid.write_report(link.dev, request.view_of(), mut link.ov, 500u32)?
+    if sent == 0u64 {
+        fail NoReply { what: "mixer mute" }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Device information
+
+pub fn identity(mut link: Link) -> oca.proto.Identity needs { oca.hid.HidSys } fails { oca.hid.HidError, NoReply, Refused } {
+    let request: Vec<u8> = oca.proto.identity_request()
+    ask(mut link, request.view_of(), "device identity", { r => oca.proto.parse_identity(r) })?
+}
+
+pub fn firmware(mut link: Link) -> str needs { oca.hid.HidSys } fails { oca.hid.HidError, NoReply, Refused } {
+    let request: Vec<u8> = oca.proto.firmware_request()
+    ask(mut link, request.view_of(), "firmware version", { r => oca.proto.parse_firmware(r) })?
+}
+
+pub fn serial(mut link: Link) -> str needs { oca.hid.HidSys } fails { oca.hid.HidError, NoReply, Refused } {
+    let request: Vec<u8> = oca.proto.serial_request()
+    ask(mut link, request.view_of(), "serial number", { r => oca.proto.parse_serial(r) })?
+}
+
+/// The mask of effect groups the device's DSP has.
+pub fn effects(mut link: Link) -> u32 needs { oca.hid.HidSys } fails { oca.hid.HidError, NoReply, Refused } {
+    let request: Vec<u8> = oca.proto.effects_request()
+    ask(mut link, request.view_of(), "effect support", { r => oca.proto.parse_effects(r) })?
+}
+
+/// Restores the device's own settings to factory defaults.
+pub fn factory_reset(mut link: Link) needs { oca.hid.HidSys } fails { oca.hid.HidError, NoReply, Refused } {
+    let request: Vec<u8> = oca.proto.factory_reset_request()
+    command(mut link, request.view_of(), "factory reset")?
+}

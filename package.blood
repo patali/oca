@@ -1,0 +1,42 @@
+Package {
+    name: "oca"
+    version: "0.1.0"
+    entry: "oca.main"
+    src: "src"
+    // The window is drawn with Blood's own UI library, which carries native code.
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+    ]
+    // Windows-only for now: talks to the sound card's HID control interface through
+    // hid.dll, cfgmgr32.dll and kernel32.dll, and to the Windows volume controls through
+    // COM (ole32.dll). No C sources are compiled.
+    ffi: Ffi {
+        symbols: [
+            "CM_Get_Device_Interface_List_SizeW",
+            "CM_Get_Device_Interface_ListW",
+            "HidD_GetPreparsedData",
+            "HidD_FreePreparsedData",
+            "HidP_GetCaps",
+            "CreateFileW",
+            "CreateEventW",
+            "ResetEvent",
+            "ReadFile",
+            "WriteFile",
+            "GetOverlappedResult",
+            "CancelIoEx",
+            "WaitForSingleObject",
+            "CloseHandle",
+            "GetLastError",
+            "Sleep",
+            "CoInitializeEx",
+            "CoCreateInstance",
+            "CoTaskMemFree",
+            "PropVariantClear",
+            "SetProcessWorkingSetSize",
+            "SetEnvironmentVariableW",
+            "@indirect",
+        ]
+        windows: Link { libs: ["hid", "cfgmgr32", "ole32"] }
+    }
+}

@@ -1,0 +1,493 @@
+/// Reads the preset files of an installed Creative App and keeps them as oca presets.
+/// Nothing of Creative's is shipped with oca; this converts what is already on the computer.
+namespace oca.creative
+
+/// A converted preset with the identifier Creative's files use to refer to it.
+pub struct Imported {
+    id: str,
+    preset: oca.store.Preset,
+}
+
+/// What an import did.
+pub struct Summary {
+    saved: u64,
+    kept: u64,
+    unreadable: Vec<str>,
+}
+
+priv fn text_in(node: std.json.DocNode, key: str) -> str {
+    let found: Option<std.json.DocNode> = node.get(key)
+    if found is .Some(n) {
+        let text: Option<str> = n.as_str()
+        if text is .Some(t) {
+            return t
+        }
+    }
+    ""
+}
+
+/// A number, or a truth value as 1 or 0.
+priv fn number_in(node: std.json.DocNode, key: str) -> Option<f32> {
+    let found: Option<std.json.DocNode> = node.get(key)
+    let .Some(n) = found else {
+        return .None
+    }
+    let number: Option<f64> = n.as_f64()
+    if number is .Some(x) {
+        return .Some(x.to_f32())
+    }
+    let flag: Option<bool> = n.as_bool()
+    if flag is .Some(b) {
+        return .Some(if b { 1.0f32 } else { 0.0f32 })
+    }
+    .None
+}
+
+/// Which output a settings block is for. Factory files say `Speaker` or `Headphone`; the
+/// app's own saved files say 1 or 0.
+priv fn output_in(block: std.json.DocNode) -> Option<oca.proto.Output> {
+    let found: Option<std.json.DocNode> = block.get("Type")
+    let .Some(kind) = found else {
+        return .None
+    }
+    let text: Option<str> = kind.as_str()
+    if text is .Some(t) {
+        return match t {
+            "Speaker" => .Some(.Speakers),
+            "Headphone" => .Some(.Headphones),
+            _ => .None,
+        }
+    }
+    let number: Option<u64> = kind.as_u64()
+    if number is .Some(n) {
+        return match n {
+            0u64 => .Some(.Headphones),
+            1u64 => .Some(.Speakers),
+            _ => .None,
+        }
+    }
+    .None
+}
+
+/// The setting name of an equalizer band: `eq-` and 1000 give `eq-1khz`.
+pub fn band_name(prefix: str, hertz: u64) -> str {
+    if hertz >= 1000u64 {
+        "$prefix${hertz / 1000u64}khz"
+    } else {
+        "$prefix${hertz}hz"
+    }
+}
+
+/// `PitchBoost` becomes `Pitch Boost`.
+pub fn spaced(id: str) -> str {
+    spaced_of(id)
+}
+
+priv fn spaced_of(bytes: [u8]) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0..bytes.len() {
+        let upper: bool = bytes[i] >= 'A' && bytes[i] <= 'Z'
+        if upper && i > 0u64 && bytes[i - 1u64] >= 'a' && bytes[i - 1u64] <= 'z' {
+            out.push_byte(' ')
+        }
+        out.push_byte(bytes[i])
+    }
+    out.to_str() ?? ""
+}
+
+priv fn put(mut items: Vec<oca.settings.Item>, name: str, value: Option<f32>) {
+    if value is .Some(v) {
+        // Only settings this device has, so bands the hardware lacks are left out.
+        if oca.proto.find_param(name) is .Some(_) {
+            items.push(oca.settings.Item { name: name.clone(), number: v })
+        }
+    }
+}
+
+/// The equalizer values of one settings block: the pre-amplifier and one value per band.
+priv fn bands_in(block: std.json.DocNode, prefix: str) -> Vec<oca.settings.Item> {
+    let out: Vec<oca.settings.Item> = []
+    put(mut out, "${prefix}preamp", number_in(block, "PreAmp"))
+    let found: Option<std.json.DocNode> = block.get("Bands")
+    let .Some(bands) = found else {
+        return out
+    }
+    for i in 0..bands.len() {
+        let at: Option<std.json.DocNode> = bands.at(i)
+        let .Some(band) = at else {
+            continue
+        }
+        let hertz: Option<f32> = number_in(band, "Frequency")
+        if hertz is .Some(hz) {
+            put(mut out, band_name(prefix, hz.to_u64()), number_in(band, "Value"))
+        }
+    }
+    out
+}
+
+priv fn name_in(top: std.json.DocNode) -> str {
+    let display: str = text_in(top, "DisplayName")
+    if !display.is_empty() {
+        return display
+    }
+    let name: str = text_in(top, "Name")
+    if !name.is_empty() {
+        return name
+    }
+    spaced(text_in(top, "Id"))
+}
+
+priv fn store_section(mut preset: oca.store.Preset, output: Option<oca.proto.Output>, move items: Vec<oca.settings.Item>) {
+    match output {
+        .Some(.Speakers) => preset.speakers = items,
+        .Some(.Headphones) => preset.headphones = items,
+        .None => preset.any = items,
+    }
+}
+
+/// An equalizer preset file.
+pub fn eq_of(text: str) -> Option<Imported> {
+    let parsed: Result<std.json.Doc, std.json.Bad> = try std.json.Doc.parse(text)
+    let .Ok(doc) = parsed else {
+        return .None
+    }
+    let top: std.json.DocNode = doc.root()
+    let found: Option<std.json.DocNode> = top.get("Settings")
+    let .Some(blocks) = found else {
+        return .None
+    }
+    let preset: oca.store.Preset = oca.store.Preset.new("eq", name_in(top))
+    for i in 0..blocks.len() {
+        let at: Option<std.json.DocNode> = blocks.at(i)
+        if at is .Some(block) {
+            store_section(mut preset, output_in(block), move bands_in(block, "eq-"))
+        }
+    }
+    if preset.name.is_empty() || (preset.any.is_empty() && preset.speakers.is_empty() && preset.headphones.is_empty()) {
+        return .None
+    }
+    .Some(Imported { id: text_in(top, "Id"), preset })
+}
+
+priv fn effect(mut items: Vec<oca.settings.Item>, block: std.json.DocNode, group: str, name: str) {
+    let found: Option<std.json.DocNode> = block.get(group)
+    if found is .Some(g) {
+        put(mut items, name, number_in(g, "Enable"))
+        put(mut items, "$name-level", number_in(g, "Level"))
+    }
+}
+
+/// The equalizer values that the preset `id` holds for `output`.
+priv fn eq_values(eqs: [Imported], id: str, output: Option<oca.proto.Output>) -> Vec<oca.settings.Item> {
+    for e in eqs {
+        if e.id == id {
+            return match output {
+                .Some(o) => e.preset.for_output(o),
+                .None => e.preset.any.clone(),
+            }
+        }
+    }
+    []
+}
+
+/// A sound mode file. `eqs` are the equalizer presets it may refer to.
+pub fn mode_of(text: str, eqs: [Imported]) -> Option<Imported> {
+    let parsed: Result<std.json.Doc, std.json.Bad> = try std.json.Doc.parse(text)
+    let .Ok(doc) = parsed else {
+        return .None
+    }
+    let top: std.json.DocNode = doc.root()
+    let found: Option<std.json.DocNode> = top.get("Settings")
+    let .Some(blocks) = found else {
+        return .None
+    }
+    let preset: oca.store.Preset = oca.store.Preset.new("mode", name_in(top))
+    for i in 0..blocks.len() {
+        let at: Option<std.json.DocNode> = blocks.at(i)
+        let .Some(block) = at else {
+            continue
+        }
+        let output: Option<oca.proto.Output> = output_in(block)
+        let items: Vec<oca.settings.Item> = []
+        effect(mut items, block, "Surround", "surround")
+        effect(mut items, block, "Crystalizer", "crystalizer")
+        effect(mut items, block, "Bass", "bass")
+        effect(mut items, block, "SVM", "smart-volume")
+        effect(mut items, block, "DialogPlus", "dialog-plus")
+        let bass: Option<std.json.DocNode> = block.get("Bass")
+        if bass is .Some(b) {
+            put(mut items, "bass-crossover", number_in(b, "XOver"))
+        }
+        let volume: Option<std.json.DocNode> = block.get("SVM")
+        if volume is .Some(v) {
+            put(mut items, "smart-volume-mode", number_in(v, "Mode"))
+        }
+        let eq: Option<std.json.DocNode> = block.get("GraphicEQ")
+        if eq is .Some(g) {
+            put(mut items, "eq", number_in(g, "Enable"))
+            for item in move eq_values(eqs, text_in(g, "PresetId"), output) {
+                items.push(item)
+            }
+        }
+        store_section(mut preset, output, move items)
+    }
+    if preset.name.is_empty() || (preset.any.is_empty() && preset.speakers.is_empty() && preset.headphones.is_empty()) {
+        return .None
+    }
+    .Some(Imported { id: text_in(top, "Id"), preset })
+}
+
+/// A microphone equalizer profile file.
+pub fn mic_eq_of(text: str) -> Option<Imported> {
+    let parsed: Result<std.json.Doc, std.json.Bad> = try std.json.Doc.parse(text)
+    let .Ok(doc) = parsed else {
+        return .None
+    }
+    let top: std.json.DocNode = doc.root()
+    let found: Option<std.json.DocNode> = top.get("Settings")
+    let .Some(blocks) = found else {
+        return .None
+    }
+    let first: Option<std.json.DocNode> = blocks.at(0u64)
+    let .Some(block) = first else {
+        return .None
+    }
+    let preset: oca.store.Preset = oca.store.Preset.new("mic-eq", name_in(top))
+    preset.any = bands_in(block, "mic-eq-")
+    if preset.name.is_empty() || preset.any.is_empty() {
+        return .None
+    }
+    .Some(Imported { id: text_in(top, "Id"), preset })
+}
+
+/// A voice effect profile file: eight values in the order the device numbers them.
+pub fn voice_of(text: str) -> Option<Imported> {
+    let parsed: Result<std.json.Doc, std.json.Bad> = try std.json.Doc.parse(text)
+    let .Ok(doc) = parsed else {
+        return .None
+    }
+    let top: std.json.DocNode = doc.root()
+    let found: Option<std.json.DocNode> = top.get("Settings")
+    let .Some(blocks) = found else {
+        return .None
+    }
+    let first: Option<std.json.DocNode> = blocks.at(0u64)
+    let .Some(block) = first else {
+        return .None
+    }
+    let list: Option<std.json.DocNode> = block.get("Bands")
+    let .Some(bands) = list else {
+        return .None
+    }
+    let wanted: Vec<oca.proto.Param> = oca.presets.params_of("voice")
+    let preset: oca.store.Preset = oca.store.Preset.new("voice", name_in(top))
+    for i in 0..bands.len() {
+        let at: Option<std.json.DocNode> = bands.at(i)
+        let .Some(band) = at else {
+            continue
+        }
+        let index: Option<f32> = number_in(band, "Index")
+        if index is .Some(n) {
+            if n.to_u64() < wanted.len() {
+                put(mut preset.any, wanted[n.to_u64()].name, number_in(band, "Value"))
+            }
+        }
+    }
+    if preset.name.is_empty() || preset.any.is_empty() {
+        return .None
+    }
+    .Some(Imported { id: text_in(top, "Id"), preset })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Walking an installation
+
+priv fn json_files(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => [] }
+    for e in entries {
+        if e.name.ends_with(".json") {
+            out.push(oca.store.join(dir, e.name))
+        }
+    }
+    out.sort()
+    out
+}
+
+priv fn text_of(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => .None,
+    }
+}
+
+priv fn keep(root: str, preset: oca.store.Preset, replace: bool, mut sum: Summary) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !replace && oca.store.exists(root, preset.kind, preset.name) {
+        sum.kept += 1u64
+        return
+    }
+    oca.store.save(root, preset)?
+    sum.saved += 1u64
+}
+
+/// The folders that hold a Creative App's files for this device: the installed presets, and
+/// what the app saved for the signed-in Windows user.
+pub fn default_folders() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<str> = []
+    let shared: Option<str> = std.sys.Env.var_non_empty("ProgramData")
+    if shared is .Some(dir) {
+        out.push(oca.store.join(dir, "Creative\\CreativeApp\\Product\\SB1900"))
+    }
+    let local: Option<str> = std.sys.Env.var_non_empty("LOCALAPPDATA")
+    if local is .Some(dir) {
+        let base: str = oca.store.join(dir, "Creative")
+        let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(base) catch { std.sys.IoError { .. } => [] }
+        for e in entries {
+            out.push(oca.store.join(oca.store.join(base, e.name), "Product\\SB1900"))
+        }
+    }
+    out
+}
+
+/// Converts every preset found under `folders` into the store at `root`. Presets that already
+/// exist there are left alone unless `replace` is set.
+pub fn import_from(folders: [str], root: str, replace: bool) -> Summary needs { std.sys.Fs } fails { std.sys.IoError } {
+    let sum: Summary = Summary { saved: 0u64, kept: 0u64, unreadable: [] }
+    // Equalizer presets first: sound modes refer to them.
+    let eqs: Vec<Imported> = []
+    for folder in folders {
+        for path in move json_files(oca.store.join(folder, "Presets\\EQ")) {
+            let text: Option<str> = text_of(path)
+            let converted: Option<Imported> = if text is .Some(t) { eq_of(t) } else { .None }
+            if converted is .Some(e) {
+                eqs.push(e)
+            } else {
+                sum.unreadable.push(path)
+            }
+        }
+    }
+    for e in eqs {
+        keep(root, e.preset, replace, mut sum)?
+    }
+    for folder in folders {
+        for path in move json_files(oca.store.join(folder, "SoundMode")) {
+            let text: Option<str> = text_of(path)
+            let converted: Option<Imported> = if text is .Some(t) { mode_of(t, eqs.view_of()) } else { .None }
+            if converted is .Some(m) {
+                keep(root, m.preset, replace, mut sum)?
+            } else {
+                sum.unreadable.push(path)
+            }
+        }
+        for path in move json_files(oca.store.join(folder, "MicEqProfile")) {
+            let text: Option<str> = text_of(path)
+            let converted: Option<Imported> = if text is .Some(t) { mic_eq_of(t) } else { .None }
+            if converted is .Some(m) {
+                keep(root, m.preset, replace, mut sum)?
+            } else {
+                sum.unreadable.push(path)
+            }
+        }
+        for path in move json_files(oca.store.join(folder, "VoiceFxProfile")) {
+            let text: Option<str> = text_of(path)
+            let converted: Option<Imported> = if text is .Some(t) { voice_of(t) } else { .None }
+            if converted is .Some(v) {
+                keep(root, v.preset, replace, mut sum)?
+            } else {
+                sum.unreadable.push(path)
+            }
+        }
+    }
+    sum
+}
+
+priv const SAMPLE_EQ: str = "{\"Id\": \"abc\", \"Name\": \"Warm\", \"DisplayName\": \"Warm Sound\", \"Settings\": [
+  {\"Type\": \"Speaker\", \"PreAmp\": 0.0, \"Bands\": [{\"Frequency\": 31, \"Value\": 0}, {\"Frequency\": 1000, \"Value\": 1}]},
+  {\"Type\": \"Headphone\", \"PreAmp\": -1.5, \"Bands\": [{\"Frequency\": 62, \"Value\": 3}, {\"Frequency\": 16000, \"Value\": -2.5}]}]}"
+
+test "names equalizer bands" {
+    assert band_name("eq-", 31u64) == "eq-31hz"
+    assert band_name("eq-", 1000u64) == "eq-1khz"
+    assert band_name("mic-eq-", 4000u64) == "mic-eq-4khz"
+}
+
+test "spaces out joined words" {
+    assert spaced("PitchBoost") == "Pitch Boost"
+    assert spaced("FromUpNorth") == "From Up North"
+    assert spaced("Balanced") == "Balanced"
+    assert spaced("") == ""
+}
+
+test "converts an equalizer preset for both outputs" {
+    let converted: Option<Imported> = eq_of(SAMPLE_EQ)
+    let .Some(e) = move converted else {
+        assert false
+        return
+    }
+    assert e.id == "abc" && e.preset.name == "Warm Sound" && e.preset.kind == "eq"
+    assert e.preset.speakers.len() == 3u64
+    assert e.preset.speakers[2u64].name == "eq-1khz" && e.preset.speakers[2u64].number == 1.0f32
+    assert e.preset.headphones[0u64].name == "eq-preamp" && e.preset.headphones[0u64].number == -1.5f32
+    assert e.preset.headphones[2u64].name == "eq-16khz" && e.preset.headphones[2u64].number == -2.5f32
+}
+
+test "converts a sound mode and pulls in its equalizer" {
+    let eq: Option<Imported> = eq_of(SAMPLE_EQ)
+    let .Some(e) = move eq else {
+        assert false
+        return
+    }
+    let text: str = "{\"Id\": \"m1\", \"DisplayName\": \"Movie Night\", \"Settings\": [
+      {\"Type\": 0, \"Surround\": {\"Enable\": true, \"Level\": 0.25}, \"Bass\": {\"Enable\": false, \"Level\": 0.5, \"XOver\": 80.0},
+       \"SVM\": {\"Enable\": true, \"Level\": 0.74, \"Mode\": 2}, \"GraphicEQ\": {\"Enable\": true, \"PresetId\": \"abc\"}, \"SuperXFi\": {\"Mode\": null}}]}"
+    let converted: Option<Imported> = mode_of(text, [e])
+    let .Some(m) = move converted else {
+        assert false
+        return
+    }
+    assert m.preset.name == "Movie Night" && m.preset.kind == "mode"
+    assert m.preset.speakers.is_empty()
+    let items: Vec<oca.settings.Item> = m.preset.headphones.clone()
+    assert items[0u64].name == "surround" && items[0u64].number == 1.0f32
+    assert items[1u64].name == "surround-level" && items[1u64].number == 0.25f32
+    assert oca.presets.matches([oca.settings.Item { name: "bass-crossover", number: 80.0f32 }, oca.settings.Item { name: "smart-volume-mode", number: 2.0f32 }, oca.settings.Item { name: "eq", number: 1.0f32 }, oca.settings.Item { name: "eq-62hz", number: 3.0f32 }], items.view_of())
+}
+
+test "converts microphone equalizer and voice profiles" {
+    let mic: Option<Imported> = mic_eq_of("{\"Id\": \"VoiceClarity\", \"Name\": \"\", \"Settings\": [{\"Type\": \"Common\", \"Bands\": [{\"Frequency\": 31, \"Value\": -3}, {\"Frequency\": 4000, \"Value\": 4}, {\"Frequency\": 8000, \"Value\": 0}], \"PreAmp\": 0.0}]}")
+    let .Some(m) = move mic else {
+        assert false
+        return
+    }
+    assert m.preset.name == "Voice Clarity"
+    assert m.preset.any.len() == 2u64 && m.preset.any[1u64].name == "mic-eq-4khz" && m.preset.any[1u64].number == 4.0f32
+    let voice: Option<Imported> = voice_of("{\"Id\": \"DeepVoice\", \"Settings\": [{\"Type\": \"Common\", \"Bands\": [{\"Index\": 0, \"Value\": 383}, {\"Index\": 3, \"Value\": 0.65}, {\"Index\": 9, \"Value\": 1}]}]}")
+    let .Some(v) = move voice else {
+        assert false
+        return
+    }
+    assert v.preset.name == "Deep Voice"
+    assert v.preset.any.len() == 2u64
+    assert v.preset.any[0u64].name == "mic-voice-formant-1" && v.preset.any[1u64].name == "mic-voice-pitch"
+}
+
+test "refuses files that are not presets" {
+    assert eq_of("{}") is .None
+    assert eq_of("nonsense") is .None
+    assert mode_of("{\"Settings\": []}", []) is .None
+    assert voice_of("{\"Id\": \"X\", \"Settings\": [{}]}") is .None
+}
+
+test "an import fills the store and keeps what is already there" {
+    provide { std.sys.MemFs } {
+        let outcome: Result<bool, std.sys.IoError> = try {
+            std.sys.Fs.make_dir_all("creative\\Presets\\EQ")?
+            std.sys.write_text("creative\\Presets\\EQ\\warm.json", SAMPLE_EQ)?
+            std.sys.write_text("creative\\Presets\\EQ\\broken.json", "{")?
+            let first: Summary = import_from(["creative"], "store", false)?
+            let again: Summary = import_from(["creative"], "store", false)?
+            let forced: Summary = import_from(["creative"], "store", true)?
+            first.saved == 1u64 && first.unreadable.len() == 1u64 && again.saved == 0u64 && again.kept == 1u64 && forced.saved == 1u64 && oca.store.exists("store", "eq", "Warm Sound")
+        }
+        assert outcome is .Ok(true)
+    }
+}

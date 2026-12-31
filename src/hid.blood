@@ -1,0 +1,342 @@
+/// Windows HID transport: finds HID device interfaces and exchanges raw reports with them.
+///
+/// Pure Blood over `cfgmgr32.dll` (enumeration), `hid.dll` (capabilities) and `kernel32.dll`
+/// (overlapped file I/O). Every read is bounded by a timeout, so a silent device can never hang
+/// the caller.
+namespace oca.hid
+
+/// Non-null Win32 pointer or handle crossing the FFI boundary as an LLVM `ptr`.
+@derive(Copy)
+@repr(transparent)
+priv struct WinPtr {
+    priv addr: u64,
+}
+
+/// Nullable `LPDWORD` out-parameter cell.
+@derive(Copy)
+@repr(C)
+priv struct WinU32Out {
+    value: u32,
+}
+
+priv fn win_ptr(addr: u64) -> Option<WinPtr> {
+    if addr == 0u64 { .None } else { .Some(WinPtr { addr }) }
+}
+
+priv const INVALID_HANDLE: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+priv const SHARE_READ_WRITE: u32 = 3u32
+priv const OPEN_EXISTING: u32 = 3u32
+priv const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000u32
+priv const ERROR_IO_PENDING: u32 = 997u32
+priv const WAIT_OBJECT_0: u32 = 0u32
+priv const WAIT_TIMEOUT: u32 = 258u32
+priv const HIDP_STATUS_SUCCESS: i32 = 0x0011_0000i32
+/// `CM_GET_DEVICE_INTERFACE_LIST_PRESENT`: only interfaces of devices that are plugged in.
+priv const CM_PRESENT: u32 = 0u32
+/// Win64 `OVERLAPPED` is 32 bytes: four `u64` slots, with `hEvent` in the last one.
+priv const OVERLAPPED_U64S: u64 = 4u64
+priv const OVERLAPPED_HEVENT_IDX: u64 = 3u64
+/// `HIDP_CAPS` is 32 `USHORT`s; the first five are the ones we read.
+priv const HIDP_CAPS_U16S: u64 = 32u64
+
+/// Open for querying capabilities only: never blocked by another program's exclusive use.
+pub const ACCESS_QUERY: u32 = 0u32
+pub const ACCESS_READ: u32 = 0x8000_0000u32
+pub const ACCESS_READ_WRITE: u32 = 0xC000_0000u32
+
+pub extern service HidSys {
+    @target(os: "windows")
+    priv fn cm_list_size(mut len: u32, @ptr class_guid: [u8], device_id: Option<WinPtr>, flags: u32) -> u32 = "CM_Get_Device_Interface_List_SizeW";
+    @target(os: "windows")
+    priv fn cm_list(@ptr class_guid: [u8], device_id: Option<WinPtr>, @ptr mut buf: [u16], buf_len: u32, flags: u32) -> u32 = "CM_Get_Device_Interface_ListW";
+    @target(os: "windows")
+    priv fn get_preparsed(handle: u64, mut preparsed: u64) -> u8 = "HidD_GetPreparsedData";
+    @target(os: "windows")
+    priv fn free_preparsed(preparsed: u64) -> u8 = "HidD_FreePreparsedData";
+    @target(os: "windows")
+    priv fn get_caps(preparsed: u64, @ptr mut caps: [u16]) -> i32 = "HidP_GetCaps";
+
+    // kernel32. Parameter shapes match the standard library's own declarations of these symbols.
+    @target(os: "windows")
+    priv fn create_file(
+        @ptr path: [u16],
+        desired_access: u32,
+        share_mode: u32,
+        sec_attrs: Option<WinPtr>,
+        creation_disp: u32,
+        flags_and_attrs: u32,
+        template_file: u64,
+    ) -> u64 = "CreateFileW";
+    @target(os: "windows")
+    priv fn create_event(sec: Option<WinPtr>, manual_reset: i32, initial_state: i32, name: Option<WinPtr>) -> u64 = "CreateEventW";
+    @target(os: "windows")
+    priv fn reset_event(h_event: u64) -> i32 = "ResetEvent";
+    @target(os: "windows")
+    priv fn read_file(
+        handle: Option<WinPtr>,
+        @ptr mut buf: [u8],
+        to_read: u32,
+        mut bytes_read: Option<WinU32Out>,
+        @ptr mut overlapped: [u64],
+    ) -> i32 = "ReadFile";
+    @target(os: "windows")
+    priv fn write_file(
+        handle: Option<WinPtr>,
+        @ptr buf: [u8],
+        to_write: u32,
+        mut bytes_written: Option<WinU32Out>,
+        @ptr mut overlapped: [u64],
+    ) -> i32 = "WriteFile";
+    @target(os: "windows")
+    priv fn get_overlapped_result(h_file: u64, @ptr mut overlapped: [u64], mut transferred: u32, wait: i32) -> i32 = "GetOverlappedResult";
+    @target(os: "windows")
+    priv fn cancel_io_ex(h_file: u64, @ptr mut overlapped: [u64]) -> i32 = "CancelIoEx";
+    @target(os: "windows")
+    priv fn wait_for_single_object(handle: u64, timeout_ms: u32) -> u32 = "WaitForSingleObject";
+    @target(os: "windows")
+    priv fn close_handle(handle: u64) -> i32 = "CloseHandle";
+    @target(os: "windows")
+    priv fn last_error() -> u32 = "GetLastError";
+    @target(os: "windows")
+    priv fn sleep(ms: u32) = "Sleep";
+}
+
+/// Blocks the calling thread for `ms` milliseconds.
+pub fn sleep_ms(ms: u32) needs { HidSys } {
+    HidSys.sleep(ms)
+}
+
+/// A Windows call failed. `code` is the Win32 error (or `CONFIGRET` / `NTSTATUS` for the
+/// enumeration and capability calls).
+pub struct HidError {
+    op: str,
+    code: u32,
+}
+
+/// One HID top-level collection of a device, as Windows exposes it.
+pub struct Interface {
+    path: str,
+    usage_page: u16,
+    usage: u16,
+    in_len: u16,
+    out_len: u16,
+    feature_len: u16,
+}
+
+/// An open HID collection. Report lengths include the leading report-ID byte.
+@derive(Copy)
+pub struct Device {
+    handle: u64,
+    event: u64,
+    in_len: u64,
+    out_len: u64,
+}
+
+/// `GUID_DEVINTERFACE_HID` `{4d1e55b2-f16f-11cf-88cb-001111000030}` in memory order.
+priv fn hid_class_guid() -> Vec<u8> {
+    [
+        0xb2u8, 0x55u8, 0x1eu8, 0x4du8, 0x6fu8, 0xf1u8, 0xcfu8, 0x11u8,
+        0x88u8, 0xcbu8, 0x00u8, 0x11u8, 0x11u8, 0x00u8, 0x00u8, 0x30u8,
+    ]
+}
+
+/// Device-interface paths of every HID collection that is currently present.
+pub fn interface_paths() -> Vec<str> needs { HidSys } fails { HidError } {
+    let guid: Vec<u8> = hid_class_guid()
+    let len: u32 = 0u32
+    let cr: u32 = HidSys.cm_list_size(mut len, guid.view_of(), .None, CM_PRESENT)
+    if cr != 0u32 {
+        fail HidError { op: "CM_Get_Device_Interface_List_SizeW", code: cr }
+    }
+    let out: Vec<str> = []
+    if len <= 1u32 {
+        return out
+    }
+    let buf: Vec<u16> = Vec.filled(len.to_u64(), 0u16)
+    let cr2: u32 = {
+        let s: [u16] = buf.slice_mut(0u64, buf.len())
+        HidSys.cm_list(guid.view_of(), .None, mut s, len, CM_PRESENT)
+    }
+    if cr2 != 0u32 {
+        fail HidError { op: "CM_Get_Device_Interface_ListW", code: cr2 }
+    }
+    // The buffer is a list of NUL-terminated UTF-16 strings, ended by an empty one.
+    let start: u64 = 0u64
+    for i in 0..buf.len() {
+        if buf[i] == 0u16 {
+            if i > start {
+                let path: str = std.sys.utf16_slice_to_utf8(buf.view_of()[start..i]) ?? ""
+                if !path.is_empty() {
+                    out.push(move path)
+                }
+            }
+            start = i + 1u64
+        }
+    }
+    out
+}
+
+/// Opens a device-interface path for overlapped I/O and returns the raw handle.
+pub fn open_handle(path: str, access: u32) -> u64 needs { HidSys } fails { HidError } {
+    let wide: Vec<u16> = std.sys.utf8_to_utf16_nul(path)
+    let h: u64 = HidSys.create_file(wide.view_of(), access, SHARE_READ_WRITE, .None, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, 0u64)
+    let code: u32 = if h == INVALID_HANDLE { HidSys.last_error() } else { 0u32 }
+    let _keep: u64 = wide.len()
+    if h == INVALID_HANDLE {
+        fail HidError { op: "CreateFileW", code }
+    }
+    h
+}
+
+pub fn close_handle(handle: u64) needs { HidSys } {
+    let _ = HidSys.close_handle(handle)
+}
+
+/// Reads the usage and report lengths of an open collection.
+priv fn read_caps(handle: u64, path: str) -> Interface needs { HidSys } fails { HidError } {
+    let preparsed: u64 = 0u64
+    if HidSys.get_preparsed(handle, mut preparsed) == 0u8 {
+        fail HidError { op: "HidD_GetPreparsedData", code: HidSys.last_error() }
+    }
+    let raw: Vec<u16> = Vec.filled(HIDP_CAPS_U16S, 0u16)
+    let status: i32 = {
+        let s: [u16] = raw.slice_mut(0u64, HIDP_CAPS_U16S)
+        HidSys.get_caps(preparsed, mut s)
+    }
+    let _ = HidSys.free_preparsed(preparsed)
+    if status != HIDP_STATUS_SUCCESS {
+        fail HidError { op: "HidP_GetCaps", code: status.to_u32() }
+    }
+    Interface {
+        path: path.clone(),
+        usage: raw[0u64],
+        usage_page: raw[1u64],
+        in_len: raw[2u64],
+        out_len: raw[3u64],
+        feature_len: raw[4u64],
+    }
+}
+
+/// HID collections whose path contains `needle` (lower-case, e.g. `"vid_041e&pid_329b"`).
+/// Collections that cannot be opened even for a capability query are skipped.
+pub fn find(needle: str) -> Vec<Interface> needs { HidSys } fails { HidError } {
+    let found: Vec<Interface> = []
+    let paths: Vec<str> = interface_paths()?
+    for path in paths {
+        if !std.text.ascii_lower_str(path).contains(needle) {
+            continue
+        }
+        let opened: Result<u64, HidError> = try open_handle(path, ACCESS_QUERY)
+        if opened is .Ok(h) {
+            let caps: Result<Interface, HidError> = try read_caps(h, path)
+            close_handle(h)
+            if caps is .Ok(info) {
+                found.push(move info)
+            }
+        }
+    }
+    found
+}
+
+/// Opens a collection found by `find` for report I/O.
+pub fn open(info: Interface, access: u32) -> Device needs { HidSys } fails { HidError } {
+    let handle: u64 = open_handle(info.path, access)?
+    let event: u64 = HidSys.create_event(.None, 1i32, 0i32, .None)
+    if event == 0u64 {
+        let code: u32 = HidSys.last_error()
+        close_handle(handle)
+        fail HidError { op: "CreateEventW", code }
+    }
+    Device { handle, event, in_len: info.in_len.to_u64(), out_len: info.out_len.to_u64() }
+}
+
+pub fn close(dev: Device) needs { HidSys } {
+    close_handle(dev.event)
+    close_handle(dev.handle)
+}
+
+/// A zeroed `OVERLAPPED` for `read_report` / `write_report`. Reuse one per device.
+pub fn new_overlapped() -> Vec<u64> {
+    Vec.filled(OVERLAPPED_U64S, 0u64)
+}
+
+priv fn arm_overlapped(dev: Device, mut ov: Vec<u64>) needs { HidSys } {
+    let _ = HidSys.reset_event(dev.event)
+    for i in 0..OVERLAPPED_U64S {
+        ov[i] = 0u64
+    }
+    ov[OVERLAPPED_HEVENT_IDX] = dev.event
+}
+
+/// Cancels a pending operation and waits until the kernel has let go of `ov` and the I/O buffer.
+priv fn cancel_and_drain(dev: Device, mut ov: Vec<u64>) -> u32 needs { HidSys } {
+    {
+        let s: [u64] = ov.slice_mut(0u64, OVERLAPPED_U64S)
+        let _ = HidSys.cancel_io_ex(dev.handle, mut s)
+    }
+    let got: u32 = 0u32
+    let ok: i32 = {
+        let s: [u64] = ov.slice_mut(0u64, OVERLAPPED_U64S)
+        HidSys.get_overlapped_result(dev.handle, mut s, mut got, 1i32)
+    }
+    if ok != 0i32 { got } else { 0u32 }
+}
+
+/// Waits for the operation armed on `ov`. Returns the bytes transferred, or 0 on timeout.
+priv fn finish(dev: Device, op: str, started: i32, mut ov: Vec<u64>, timeout_ms: u32) -> u64 needs { HidSys } fails { HidError } {
+    if started == 0i32 {
+        let code: u32 = HidSys.last_error()
+        if code != ERROR_IO_PENDING {
+            fail HidError { op: op.clone(), code }
+        }
+        let waited: u32 = HidSys.wait_for_single_object(dev.event, timeout_ms)
+        if waited == WAIT_TIMEOUT {
+            return cancel_and_drain(dev, mut ov).to_u64()
+        }
+        if waited != WAIT_OBJECT_0 {
+            let wait_code: u32 = HidSys.last_error()
+            let _ = cancel_and_drain(dev, mut ov)
+            fail HidError { op: "WaitForSingleObject", code: wait_code }
+        }
+    }
+    let got: u32 = 0u32
+    let ok: i32 = {
+        let s: [u64] = ov.slice_mut(0u64, OVERLAPPED_U64S)
+        HidSys.get_overlapped_result(dev.handle, mut s, mut got, 0i32)
+    }
+    if ok == 0i32 {
+        let code: u32 = HidSys.last_error()
+        let _ = cancel_and_drain(dev, mut ov)
+        fail HidError { op: op.clone(), code }
+    }
+    got.to_u64()
+}
+
+/// Reads one input report into `buf` (at least `dev.in_len` bytes; byte 0 is the report ID).
+/// Returns the number of bytes received, or 0 if nothing arrived within `timeout_ms`.
+pub fn read_report(dev: Device, mut buf: Vec<u8>, mut ov: Vec<u64>, timeout_ms: u32) -> u64 needs { HidSys } fails { HidError } {
+    arm_overlapped(dev, mut ov)
+    let none_read: Option<WinU32Out> = .None
+    let started: i32 = {
+        let b: [u8] = buf.slice_mut(0u64, dev.in_len)
+        let s: [u64] = ov.slice_mut(0u64, OVERLAPPED_U64S)
+        HidSys.read_file(win_ptr(dev.handle), mut b, dev.in_len.to_u32(), mut none_read, mut s)
+    }
+    let n: u64 = finish(dev, "ReadFile", started, mut ov, timeout_ms)?
+    let _keep: u64 = ov.len() + buf.len()
+    n
+}
+
+/// Writes one output report (exactly `dev.out_len` bytes; byte 0 is the report ID).
+/// Returns the number of bytes accepted, or 0 if the device did not take it within `timeout_ms`.
+pub fn write_report(dev: Device, report: [u8], mut ov: Vec<u64>, timeout_ms: u32) -> u64 needs { HidSys } fails { HidError } {
+    arm_overlapped(dev, mut ov)
+    let none_written: Option<WinU32Out> = .None
+    let started: i32 = {
+        let s: [u64] = ov.slice_mut(0u64, OVERLAPPED_U64S)
+        HidSys.write_file(win_ptr(dev.handle), report, report.len().to_u32(), mut none_written, mut s)
+    }
+    let n: u64 = finish(dev, "WriteFile", started, mut ov, timeout_ms)?
+    let _keep: u64 = ov.len() + report.len()
+    n
+}
